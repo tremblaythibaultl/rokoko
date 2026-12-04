@@ -241,6 +241,8 @@ op_norm_bound = 9.8
 
 `rings/default.toml` holds these values and is used unless the environment variable `ROKOKO_RING` names another spec; a relative path is resolved against this crate's root, e.g. `ROKOKO_RING=rings/n256.toml cargo build --release`. The build fails with a message unless N is a power of two in [128, 256], q is a prime in (2^15, 2^50), q - 1 has 2-adic valuation exactly log2(N) (so X^N + 1 splits into irreducible quadratics), and 1 <= tau <= N.
 
+A spec may also set `family`, which is `"power_of_two"` (the default, the ring above) or `"trinomial"` for Z_p[X]/(X^96 - X^48 + 1) over the Goldilocks prime p = 2^64 - 2^32 + 1; the latter currently accepts only `degree = 96` with `mod_q = 18446744069414584321`. The library does not implement the trinomial ring yet, so a build with such a spec stops with one error.
+
 A crate depending on `rokoko` sets the ring in its own `.cargo/config.toml`; cargo passes `[env]` to the build scripts of dependencies as well, and `relative = true` resolves the path against the directory holding `.cargo`:
 
 ```toml
