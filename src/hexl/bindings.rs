@@ -1,5 +1,5 @@
 use incomplete_rexl as hexl;
-pub use incomplete_rexl::SlotRing;
+pub use incomplete_rexl::{SlotRing, TrinomialSlotRing};
 
 #[inline(always)]
 unsafe fn slice_from_raw<'a>(ptr: *const u64, n: u64) -> &'a [u64] {
@@ -16,8 +16,17 @@ unsafe fn slice_from_raw_mut_usize<'a>(ptr: *mut u64, n: usize) -> &'a mut [u64]
     std::slice::from_raw_parts_mut(ptr, n)
 }
 
+// The scalar helpers below run per coefficient. At the Goldilocks prime the backend's generic ones
+// leave their inline path for an out-of-line one, so a trinomial build sends that modulus straight
+// to `goldilocks`. The modulus is a constant at the call sites, which folds the test away; the
+// other family compiles the helpers as they are.
+
 #[inline(always)]
 pub unsafe fn multiply_mod(a: u64, b: u64, modulus: u64) -> u64 {
+    #[cfg(rokoko_family = "trinomial")]
+    if modulus == hexl::GOLDILOCKS_P {
+        return hexl::goldilocks::mul(a, b);
+    }
     hexl::multiply_mod(a, b, modulus)
 }
 
@@ -28,11 +37,19 @@ pub unsafe fn power_mod(a: u64, b: u64, modulus: u64) -> u64 {
 
 #[inline(always)]
 pub unsafe fn add_mod(a: u64, b: u64, modulus: u64) -> u64 {
+    #[cfg(rokoko_family = "trinomial")]
+    if modulus == hexl::GOLDILOCKS_P {
+        return hexl::goldilocks::add(a, b);
+    }
     hexl::add_mod(a, b, modulus)
 }
 
 #[inline(always)]
 pub unsafe fn sub_mod(a: u64, b: u64, modulus: u64) -> u64 {
+    #[cfg(rokoko_family = "trinomial")]
+    if modulus == hexl::GOLDILOCKS_P {
+        return hexl::goldilocks::sub(a, b);
+    }
     hexl::sub_mod(a, b, modulus)
 }
 

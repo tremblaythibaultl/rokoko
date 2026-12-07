@@ -18,6 +18,7 @@ use crate::protocol::config::{
     NextRoundCommitment, Projection, RoundProof, SimpleConfig, SimpleRoundProof, SumcheckConfig,
     SumcheckRoundProof,
 };
+#[cfg(not(rokoko_family = "trinomial"))]
 use crate::protocol::snark::{ClaimsProof, WitnessShape};
 use crate::protocol::sumcheck_utils::polynomial::Polynomial;
 
@@ -31,7 +32,10 @@ const SCALE_BITS: u32 = 12;
 const SCALE: u32 = 1 << SCALE_BITS;
 const RANS_LOW: u32 = 1 << 16;
 const LANES: usize = 8;
-const SYMBOLS: usize = 56;
+/// Octaves `0..SYMBOLS`. A centred residue is at most `q/2 < 2^63`, so its octave is below 64
+/// and 64 symbols cover any `q`; below `2^55` the format keeps 56, since the symbol count enters
+/// the cost estimate that picks coded over raw.
+const SYMBOLS: usize = if MOD_Q >> 55 == 0 { 56 } else { 64 };
 const ROLES: usize = 16;
 const MAX_ELEMENTS: usize = 1 << 20;
 const VERSION: u8 = 1;
@@ -62,6 +66,7 @@ impl Allowance {
 
     /// The claims proof over a witness of `shape`: a round polynomial per variable and the two
     /// openings.
+    #[cfg(not(rokoko_family = "trinomial"))]
     fn claims(shape: WitnessShape) -> Allowance {
         let mut allowance = Allowance {
             cells: 0,
@@ -162,6 +167,8 @@ enum Role {
     ProjectionCt,
     BatchedProjection,
     OpeningRhs,
+    // SNARK mode only; kept in every family so that the header always has `ROLES` models.
+    #[cfg_attr(rokoko_family = "trinomial", allow(dead_code))]
     WitnessEval,
 }
 
@@ -840,7 +847,7 @@ impl Encoder {
             if !model.coded {
                 raw.put_wide(
                     if *c < 0 {
-                        (MOD_Q as i64 + *c) as u64
+                        MOD_Q - c.unsigned_abs()
                     } else {
                         *c as u64
                     },
@@ -1253,6 +1260,7 @@ fn representation(tag: u64) -> Result<Representation, WireError> {
     })
 }
 
+#[cfg(not(rokoko_family = "trinomial"))]
 pub fn initial_to_bytes(proof: &ClaimsProof) -> Vec<u8> {
     let mut encoder = Encoder::new();
     encoder.polys(&proof.polys);
@@ -1262,6 +1270,7 @@ pub fn initial_to_bytes(proof: &ClaimsProof) -> Vec<u8> {
 }
 
 /// Like `from_bytes_for`, for the claims proof over a witness of `shape`.
+#[cfg(not(rokoko_family = "trinomial"))]
 pub fn initial_from_bytes_for(
     shape: impl Into<WitnessShape>,
     bytes: &[u8],
@@ -1323,6 +1332,7 @@ pub(crate) mod tests {
     }
 
     /// A claims fixture with `polys` round polynomials.
+    #[cfg(not(rokoko_family = "trinomial"))]
     fn initial_from_bytes(polys: usize, bytes: &[u8]) -> Result<ClaimsProof, WireError> {
         initial_from_bytes_for((1 << polys, 1), bytes)
     }
@@ -1530,22 +1540,25 @@ pub(crate) mod tests {
             Some(WireError::Malformed)
         );
 
-        let mut claims = ClaimsProof {
-            polys: (2..=3).map(poly).collect(),
-            witness_eval: uniform(),
-            conj_witness_eval: Some(uniform()),
-        };
-        let bytes = initial_to_bytes(&claims);
-        assert!(initial_from_bytes(2, &bytes).is_ok());
-        assert_eq!(
-            initial_from_bytes(1, &bytes).err(),
-            Some(WireError::Malformed)
-        );
-        claims.polys = vec![Polynomial::new(0); 1 << 16];
-        assert_eq!(
-            initial_from_bytes(20, &initial_to_bytes(&claims)).err(),
-            Some(WireError::Malformed)
-        );
+        #[cfg(not(rokoko_family = "trinomial"))]
+        {
+            let mut claims = ClaimsProof {
+                polys: (2..=3).map(poly).collect(),
+                witness_eval: uniform(),
+                conj_witness_eval: Some(uniform()),
+            };
+            let bytes = initial_to_bytes(&claims);
+            assert!(initial_from_bytes(2, &bytes).is_ok());
+            assert_eq!(
+                initial_from_bytes(1, &bytes).err(),
+                Some(WireError::Malformed)
+            );
+            claims.polys = vec![Polynomial::new(0); 1 << 16];
+            assert_eq!(
+                initial_from_bytes(20, &initial_to_bytes(&claims)).err(),
+                Some(WireError::Malformed)
+            );
+        }
     }
 
     /// The decoder accepts only the bytes the encoder writes: a change to a coding choice (a
@@ -1604,17 +1617,20 @@ pub(crate) mod tests {
             );
         }
 
-        let mut claims = ClaimsProof {
-            polys: (2..=3).map(poly).collect(),
-            witness_eval: uniform(),
-            conj_witness_eval: Some(uniform()),
-        };
-        assert!(initial_from_bytes(2, &initial_to_bytes(&claims)).is_ok());
-        claims.witness_eval.representation = Representation::Coefficients;
-        assert_eq!(
-            initial_from_bytes(2, &initial_to_bytes(&claims)).err(),
-            Some(WireError::Malformed)
-        );
+        #[cfg(not(rokoko_family = "trinomial"))]
+        {
+            let mut claims = ClaimsProof {
+                polys: (2..=3).map(poly).collect(),
+                witness_eval: uniform(),
+                conj_witness_eval: Some(uniform()),
+            };
+            assert!(initial_from_bytes(2, &initial_to_bytes(&claims)).is_ok());
+            claims.witness_eval.representation = Representation::Coefficients;
+            assert_eq!(
+                initial_from_bytes(2, &initial_to_bytes(&claims)).err(),
+                Some(WireError::Malformed)
+            );
+        }
     }
 
     /// A round polynomial is written at its degree, so one held with a zero leading coefficient
@@ -1795,6 +1811,7 @@ pub(crate) mod tests {
         fixtures
     }
 
+    #[cfg(not(rokoko_family = "trinomial"))]
     fn claims_fixtures() -> Vec<ClaimsProof> {
         vec![
             ClaimsProof {
@@ -1822,6 +1839,7 @@ pub(crate) mod tests {
             let bytes = to_bytes(&proof);
             assert_eq!(to_bytes(&from_bytes(&bytes).unwrap()), bytes);
         }
+        #[cfg(not(rokoko_family = "trinomial"))]
         for claims in claims_fixtures() {
             let bytes = initial_to_bytes(&claims);
             assert_eq!(
@@ -1843,6 +1861,7 @@ pub(crate) mod tests {
                 }
             }
         }
+        #[cfg(not(rokoko_family = "trinomial"))]
         for (seed, claims) in claims_fixtures().iter().enumerate() {
             for mutated in mutations(&initial_to_bytes(claims), 2000, 100 + seed as u64) {
                 if let Ok(decoded) = initial_from_bytes(3, &mutated) {
@@ -1959,6 +1978,7 @@ pub(crate) mod tests {
         assert_eq!(from_bytes(&wide).err(), Some(WireError::Malformed));
     }
 
+    #[cfg(not(rokoko_family = "trinomial"))]
     fn claims_written(
         claims: &ClaimsProof,
         padded: bool,
@@ -1997,25 +2017,28 @@ pub(crate) mod tests {
     #[test]
     fn wire_refuses_a_shape_written_otherwise() {
         init_common();
-        let claims = |witness_eval| ClaimsProof {
-            polys: (2..=3).map(poly).collect(),
-            witness_eval,
-            conj_witness_eval: Some(uniform()),
-        };
-        for (claims, flip) in [(claims(uniform()), false), (claims(short(1 << 5)), true)] {
-            let canonical = claims_written(&claims, false, &[1], 1, flip);
-            assert_eq!(canonical, initial_to_bytes(&claims));
-            assert!(initial_from_bytes(2, &canonical).is_ok());
-            for written in [
-                claims_written(&claims, true, &[1], 1, flip),
-                claims_written(&claims, false, &[0x81, 0], 1, flip),
-                claims_written(&claims, false, &[1], 0, flip),
-                claims_written(&claims, false, &[1], 1, !flip),
-            ] {
-                assert_eq!(
-                    initial_from_bytes(2, &written).err(),
-                    Some(WireError::Malformed)
-                );
+        #[cfg(not(rokoko_family = "trinomial"))]
+        {
+            let claims = |witness_eval| ClaimsProof {
+                polys: (2..=3).map(poly).collect(),
+                witness_eval,
+                conj_witness_eval: Some(uniform()),
+            };
+            for (claims, flip) in [(claims(uniform()), false), (claims(short(1 << 5)), true)] {
+                let canonical = claims_written(&claims, false, &[1], 1, flip);
+                assert_eq!(canonical, initial_to_bytes(&claims));
+                assert!(initial_from_bytes(2, &canonical).is_ok());
+                for written in [
+                    claims_written(&claims, true, &[1], 1, flip),
+                    claims_written(&claims, false, &[0x81, 0], 1, flip),
+                    claims_written(&claims, false, &[1], 0, flip),
+                    claims_written(&claims, false, &[1], 1, !flip),
+                ] {
+                    assert_eq!(
+                        initial_from_bytes(2, &written).err(),
+                        Some(WireError::Malformed)
+                    );
+                }
             }
         }
 
@@ -2059,6 +2082,27 @@ pub(crate) mod tests {
         encoder.finish()
     }
 
+    /// `to_bytes(proof)` with `value` written over the field of its first raw cell.
+    fn with_raw_field(proof: &SumcheckRoundProof, value: u64) -> Vec<u8> {
+        let mut encoder = Encoder::new();
+        encoder.sumcheck(proof);
+        let models: Vec<Model> = encoder.counts.iter().map(Model::chosen).collect();
+        let coded = |role: u8| models[role as usize].coded;
+        assert!(encoder.cells.iter().any(|(_, role)| !coded(*role)));
+        let at: usize = encoder
+            .cells
+            .iter()
+            .take_while(|(_, role)| coded(*role))
+            .map(|(c, _)| octave(*c))
+            .sum();
+        spliced(&encoder.finish(), 3, |raw| {
+            for bit in 0..residue_bits() as usize {
+                let (byte, mask) = ((at + bit) >> 3, 1u8 << ((at + bit) & 7));
+                raw[byte] = raw[byte] & !mask | if value >> bit & 1 == 1 { mask } else { 0 };
+            }
+        })
+    }
+
     #[test]
     fn wire_refuses_a_coefficient_outside_its_residues() {
         init_common();
@@ -2067,11 +2111,14 @@ pub(crate) mod tests {
             let bytes = with_cell(&proof, coded, 5);
             assert_eq!(to_bytes(&from_bytes(&bytes).unwrap()), bytes);
         }
-        for (coded, c) in [(false, MOD_Q as i64), (true, (MOD_Q / 2 + 1) as i64)] {
-            assert_eq!(
-                from_bytes(&with_cell(&proof, coded, c)).err(),
-                Some(WireError::Malformed)
-            );
+        // A raw cell holding `q`: no centred `i64` cell writes it once `q` is past `2^63`, so it
+        // is then written over the cell's field.
+        let raw = match i64::try_from(MOD_Q) {
+            Ok(q) => with_cell(&proof, false, q),
+            Err(_) => with_raw_field(&proof, MOD_Q),
+        };
+        for bytes in [raw, with_cell(&proof, true, (MOD_Q / 2 + 1) as i64)] {
+            assert_eq!(from_bytes(&bytes).err(), Some(WireError::Malformed));
         }
     }
 }

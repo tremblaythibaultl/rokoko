@@ -1,3 +1,4 @@
+use crate::common::arithmetic::LAZY_REDUCTION;
 use crate::common::config::*;
 use crate::hexl::bindings::*;
 use crate::protocol::config::SizeableProof;
@@ -230,7 +231,7 @@ impl RingElement {
             "Not in Incomplete NTT representation"
         );
 
-        if SLOT_DEGREE == 4 {
+        if matches!(SLOT_DEGREE, 3 | 4) {
             self.swap_inverted_slots();
         }
         unsafe {
@@ -260,16 +261,18 @@ impl RingElement {
                 MOD_Q,
             );
         }
-        if SLOT_DEGREE == 4 {
+        if matches!(SLOT_DEGREE, 3 | 4) {
             self.swap_inverted_slots();
         }
         self.representation = Representation::IncompleteNTT;
     }
 
-    /// Parts 1 and 3 of the slots whose homogenization inverts `X` trade places.
+    /// Parts 1 and `D - 1` (3 for degree 4, 2 for degree 3) of the slots whose homogenization
+    /// inverts `X` trade places.
     fn swap_inverted_slots(&mut self) {
         for &slot in INVERTED_SLOTS.iter() {
-            self.v.swap(NUM_SLOTS + slot, 3 * NUM_SLOTS + slot);
+            self.v
+                .swap(NUM_SLOTS + slot, (SLOT_DEGREE - 1) * NUM_SLOTS + slot);
         }
     }
 
@@ -371,20 +374,12 @@ impl RingElement {
     }
 
     fn conjugate_in_place_ref(&mut self) {
-        // True Galois conjugation: X -> X^{-1} = -X^{n-1} in Z_q[X]/(X^n + 1)
-        // In coefficient form: [c_0, c_1, ..., c_{n-1}] -> [c_0, -c_{n-1}, -c_{n-2}, ..., -c_1]
+        // True Galois conjugation X -> X^{-1}, in coefficient space (`conjugate_coefficients`).
         // Reference implementation used for deriving NTT-domain transformations
         debug_assert_eq!(self.representation, Representation::IncompleteNTT);
         self.from_incomplete_ntt_to_strided_coefficients();
         self.from_strided_coefficients_to_coefficients();
-
-        // Reverse and negate coefficients 1 to n-1
-        for i in 1..(DEGREE / 2 + 1) {
-            let temp = self.v[i];
-            self.v[i] = MOD_Q - self.v[DEGREE - i];
-            self.v[DEGREE - i] = MOD_Q - temp;
-        }
-
+        conjugate_coefficients(&mut self.v);
         self.from_coefficients_to_strided_coefficients();
         self.from_strided_coefficients_to_incomplete_ntt_representation();
     }
@@ -396,7 +391,8 @@ impl RingElement {
     }
 
     pub fn conjugate_in_place(&mut self) {
-        // True Galois conjugation: X -> X^{-1} = -X^{n-1} in Z_q[X]/(X^n + 1)
+        // True Galois conjugation: X -> X^{-1}, which is -X^{N-1} in Z_q[X]/(X^N + 1) and
+        // X^{n-1} - X^{2n-1} in Z_p[X]/(X^{2n} - X^n + 1)
         // Pure NTT-domain implementation using empirically derived transformations
         //
         // PERFORMANCE: O(n) vs O(n log n)
@@ -405,12 +401,14 @@ impl RingElement {
         //
         // MATHEMATICAL FOUNDATION:
         // =======================
-        // Conjugation in coefficient space: [c_0, c_1, ..., c_{n-1}] -> [c_0, -c_{n-1}, ..., -c_1]
-        // This reverses and negates all non-constant coefficients.
+        // Conjugation in coefficient space for X^N + 1: [c_0, c_1, ..., c_{N-1}] ->
+        // [c_0, -c_{N-1}, ..., -c_1], which reverses and negates all non-constant coefficients.
+        // For X^{2n} - X^n + 1 each X^{-t} is a signed sum of at most two monomials
+        // (`conjugate_coefficients`).
         //
         // In slot j, X^{-1} = zeta_j^{-1} X^{D-1}, so the slot takes its value from the slot i
         // with zeta_i = zeta_j^{-1}, and part r of slot i lands in part (D - r) mod D of slot j,
-        // scaled by a power of zeta_j.
+        // scaled by a power of zeta_j. This holds in both families: it only uses X^D = zeta_j.
         //
         // NTT-DOMAIN TRANSFORMATION:
         // =========================
@@ -467,8 +465,8 @@ impl RingElement {
             self.representation,
             Representation::HomogenizedFieldExtensions
         );
-        if SLOT_DEGREE == 4 {
-            return self.inverse_degree4();
+        if matches!(SLOT_DEGREE, 3 | 4) {
+            return self.inverse_by_adjugates();
         }
 
         // Each slot is Z_q[X]/(X^2 - beta) where beta = FIELD_SHIFT_FACTOR.
@@ -565,7 +563,8 @@ impl RingElement {
         result
     }
 
-    fn inverse_degree4(&self) -> RingElement {
+    /// Slot by slot through [`adjugate`], with the denominators inverted in one batch.
+    fn inverse_by_adjugates(&self) -> RingElement {
         let mul = |a: u64, b: u64| unsafe { multiply_mod(a, b, MOD_Q) };
 
         let mut adjugates = [[0u64; SLOT_DEGREE]; NUM_SLOTS];
@@ -597,7 +596,16 @@ impl RingElement {
         result
     }
 
-    pub fn constant_term_from_incomplete_ntt(&self) -> u64 {
+    /// `Tr(x) / DEGREE` of an IncompleteNTT element, the trace of multiplication by `x` over the
+    /// degree, computed as the mean over the slots of part 0, `x_0(zeta_i)`: the other parts of a
+    /// slot have trace zero.
+    ///
+    /// - For `X^N + 1` this is the constant term `x_0`: the trace of `X^t` vanishes for
+    ///   `0 < t < N`.
+    /// - For `X^{2n} - X^n + 1` it is `x_0 + x_n / 2`, not the constant term: the trace of `X^n`
+    ///   is `n`. On `x conj(x)`, whose coefficient `n` vanishes, it is the squared canonical norm
+    ///   of `x` over the degree, `sum_i x_i^2 + sum_{i < n} x_i x_{i+n}`.
+    pub fn trace_over_degree(&self) -> u64 {
         debug_assert_eq!(self.representation, Representation::IncompleteNTT);
         let mut buf = [0u64; DEGREE];
         buf.copy_from_slice(&self.v);
@@ -612,7 +620,11 @@ impl RingElement {
         }
         let mut sum = 0u64;
         for i in 0..NUM_SLOTS {
-            sum += buf[i];
+            // `NUM_SLOTS` unreduced residues fit the `u64` under `LAZY_REDUCTION` only.
+            sum = match LAZY_REDUCTION {
+                true => sum + buf[i],
+                false => unsafe { add_mod(sum, buf[i], MOD_Q) },
+            };
         }
 
         // we call it once so it's probably fine
@@ -631,14 +643,32 @@ pub static CONSTANT_TERM_FACTORS: LazyLock<[u64; NUM_SLOTS]> = LazyLock::new(|| 
     factors.v[..NUM_SLOTS].try_into().unwrap()
 });
 
-pub static SHIFT_FACTORS: LazyLock<[u64; NUM_SLOTS]> = LazyLock::new(|| {
-    let mut factors = [0u64; NUM_SLOTS];
-    factors[1] = 1;
-    unsafe { ntt_forward_in_place(factors.as_mut_ptr(), factors.len(), MOD_Q) };
-    factors
+/// `zeta_i`, the root of slot `i`: slot `i` of an IncompleteNTT element is its residue modulo
+/// `X^D - zeta_i`, so `zeta_i` is slot `i` of `Y = X^D`.
+pub static SHIFT_FACTORS: LazyLock<[u64; NUM_SLOTS]> = LazyLock::new(|| match RING_FAMILY {
+    // The length-N/D negacyclic NTT of `Y`, which is part 0 of the slot transform.
+    RingFamily::PowerOfTwo => {
+        let mut factors = [0u64; NUM_SLOTS];
+        factors[1] = 1;
+        unsafe { ntt_forward_in_place(factors.as_mut_ptr(), factors.len(), MOD_Q) };
+        factors
+    }
+    // Part 0 of the trinomial slot transform of `Y`.
+    RingFamily::Trinomial => {
+        let mut y = [0u64; DEGREE];
+        y[1] = 1;
+        SLOT_RING.ntt_forward(&mut y);
+        y[..NUM_SLOTS].try_into().unwrap()
+    }
 });
 
 pub static FIELD_SHIFT_FACTOR: LazyLock<u64> = LazyLock::new(|| SHIFT_FACTORS[0]);
+
+/// [`FIELD_SHIFT_FACTOR`] of the trinomial family, as a constant: the root of slot 0 of its
+/// transform is `2^{192 / DEGREE}` (2 has order 192 modulo the Goldilocks prime), which is 4 at
+/// degree 96. The homogenized slots are then `Z_p[Y]/(Y^3 - 4)`, and a product by this constant
+/// compiles to a shift. [`degree3_homogenization`] checks it against the transform.
+const CUBIC_SHIFT_FACTOR: u64 = 1 << (192 / DEGREE);
 
 pub static INV_HALF_DEGREE: LazyLock<u64> =
     LazyLock::new(|| unsafe { power_mod(HALF_DEGREE as u64, MOD_Q - 2, MOD_Q) });
@@ -879,7 +909,13 @@ pub fn incomplete_ntt_multiplication_in_place(result: &mut RingElement, operand:
     }
 }
 
-static SLOT_RING: LazyLock<SlotRing> = LazyLock::new(|| SlotRing::new(DEGREE, MOD_Q));
+/// The slot transform and product of the ring's family, chosen at compile time.
+#[cfg(not(rokoko_family = "trinomial"))]
+type FamilySlotRing = SlotRing;
+#[cfg(rokoko_family = "trinomial")]
+type FamilySlotRing = TrinomialSlotRing;
+
+static SLOT_RING: LazyLock<FamilySlotRing> = LazyLock::new(|| FamilySlotRing::new(DEGREE, MOD_Q));
 
 /// Slot-wise product modulo `X^D - zeta_i` of two IncompleteNTT elements.
 #[inline(always)]
@@ -993,7 +1029,7 @@ pub fn incomplete_ntt_multiplication_inner(
         return;
     }
 
-    if SLOT_DEGREE == 4 {
+    if matches!(SLOT_DEGREE, 3 | 4) {
         let a = operand1.split_into_field_extensions();
         let b = operand2.split_into_field_extensions();
         let product: [FieldExtension; NUM_SLOTS] = std::array::from_fn(|i| a[i] * b[i]);
@@ -1080,6 +1116,10 @@ pub fn naive_polynomial_multiplication(
         "Result not in Coefficients representation"
     );
 
+    if RING_FAMILY == RingFamily::Trinomial {
+        return naive_trinomial_multiplication(result, operand1, operand2);
+    }
+
     for i in 0..DEGREE {
         result.v[i] = 0;
     }
@@ -1099,16 +1139,105 @@ pub fn naive_polynomial_multiplication(
     }
 }
 
+/// [`naive_polynomial_multiplication`] modulo `X^{2n} - X^n + 1`, `n = HALF_DEGREE`: the
+/// schoolbook product of degree below `4n`, then `X^t = X^{t-n} - X^{t-2n}` (`X^{2n} = X^n - 1`)
+/// from the top down.
+fn naive_trinomial_multiplication(
+    result: &mut RingElement,
+    operand1: &RingElement,
+    operand2: &RingElement,
+) {
+    let (q, n) = (MOD_Q as u128, HALF_DEGREE);
+    let mut wide = vec![0u128; 2 * DEGREE];
+    for i in 0..DEGREE {
+        for j in 0..DEGREE {
+            let prod = (operand1.v[i] as u128 * operand2.v[j] as u128) % q;
+            wide[i + j] = (wide[i + j] + prod) % q;
+        }
+    }
+    for t in (DEGREE..2 * DEGREE).rev() {
+        let c = wide[t];
+        wide[t - n] = (wide[t - n] + c) % q;
+        wide[t - 2 * n] = (wide[t - 2 * n] + q - c) % q;
+    }
+    for i in 0..DEGREE {
+        result.v[i] = wide[i] as u64;
+    }
+}
+
+/// `x(X^{-1})` of the coefficients `x`.
+///
+/// - `X^N + 1`: `X^{-t} = -X^{N-t}`, which reverses and negates `x_1, ..., x_{N-1}`.
+/// - `X^{2n} - X^n + 1`: `X^{3n} = -1`, so `X^{-t} = -X^{3n-t}` for `n < t < 2n`, `1 - X^n` for
+///   `t = n` and `X^{n-t} - X^{2n-t}` for `0 < t < n`. The result is reduced mod `q`.
+fn conjugate_coefficients(v: &mut [u64; DEGREE]) {
+    match RING_FAMILY {
+        RingFamily::PowerOfTwo => {
+            // Reverse and negate coefficients 1 to n-1
+            for i in 1..(DEGREE / 2 + 1) {
+                let temp = v[i];
+                v[i] = MOD_Q - v[DEGREE - i];
+                v[DEGREE - i] = MOD_Q - temp;
+            }
+        }
+        RingFamily::Trinomial => {
+            let n = HALF_DEGREE;
+            let mut out = [0u64; DEGREE];
+            out[0] = v[0] % MOD_Q;
+            let add = |x: &mut u64, c: u64| *x = unsafe { add_mod(*x, c, MOD_Q) };
+            let sub = |x: &mut u64, c: u64| *x = unsafe { sub_mod(*x, c, MOD_Q) };
+            for t in 1..DEGREE {
+                let c = v[t];
+                if t > n {
+                    sub(&mut out[3 * n - t], c);
+                } else if t == n {
+                    add(&mut out[0], c);
+                    sub(&mut out[n], c);
+                } else {
+                    add(&mut out[n - t], c);
+                    sub(&mut out[2 * n - t], c);
+                }
+            }
+            *v = out;
+        }
+    }
+}
+
+/// Takes the residues `s` to `s'` with `Tr(conj(s') x) / DEGREE = <s, x>` for every coefficient
+/// vector `x`: `conj(s')` is `s` lifted through the trace-dual basis of the powers of `X`.
+///
+/// For `X^{2n} - X^n + 1`, `Tr(X^i X^{-j}) / 2n` is 1 for `i = j`, `1/2` for `i - j = +-n` and 0
+/// otherwise. This Gram matrix is `[[1, 1/2], [1/2, 1]]` on each pair `(i, i + n)` and `s'` is its
+/// inverse applied to `s`: `s'_i = (4 s_i - 2 s_{i+n}) / 3`, `s'_{i+n} = (4 s_{i+n} - 2 s_i) / 3`.
+/// For `X^N + 1` the powers of `X` are their own dual basis up to conjugation, `s' = s`, and
+/// nothing calls this.
+#[cfg(rokoko_family = "trinomial")]
+pub fn trace_dual_coefficients(s: &mut [u64; DEGREE]) {
+    let n = HALF_DEGREE;
+    let mul = |a: u64, b: u64| unsafe { multiply_mod(a, b, MOD_Q) };
+    let sub = |a: u64, b: u64| unsafe { sub_mod(a, b, MOD_Q) };
+    let two_thirds = mul(2, unsafe { inv_mod(3, MOD_Q) });
+    let four_thirds = mul(2, two_thirds);
+    for i in 0..n {
+        let (low, high) = (s[i], s[i + n]);
+        s[i] = sub(mul(four_thirds, low), mul(two_thirds, high));
+        s[i + n] = sub(mul(four_thirds, high), mul(two_thirds, low));
+    }
+}
+
 pub static NORMALIZE_INCOMPLETE_NTT_FACTORS: LazyLock<[u64; DEGREE - NUM_SLOTS]> =
     LazyLock::new(|| get_roots_of_unity_trans().0);
 
 pub static NORMALIZE_INCOMPLETE_NTT_FACTORS_INVERSE: LazyLock<[u64; DEGREE - NUM_SLOTS]> =
     LazyLock::new(|| get_roots_of_unity_trans().1);
 
-/// Slots whose homogenization sends `Y` to a multiple of `X^{-1}`; only degree-4 slots have them.
+/// Slots whose homogenization sends `Y` to a multiple of `X^{-1}`; only degree-3 and degree-4
+/// slots have them.
 pub static INVERTED_SLOTS: LazyLock<Vec<usize>> = LazyLock::new(|| match SLOT_DEGREE {
+    2 => Vec::new(),
+    3 => degree3_homogenization().1,
     4 => degree4_homogenization().1,
-    _ => Vec::new(),
+    _ => unreachable!("slot degree {SLOT_DEGREE}"),
 });
 
 /// Factors of parts `1..D`, part by part, taking slot `i` of an IncompleteNTT element to
@@ -1116,7 +1245,9 @@ pub static INVERTED_SLOTS: LazyLock<Vec<usize>> = LazyLock::new(|| match SLOT_DE
 pub fn get_roots_of_unity_trans() -> ([u64; DEGREE - NUM_SLOTS], [u64; DEGREE - NUM_SLOTS]) {
     let roots_translations = match SLOT_DEGREE {
         2 => degree2_homogenization(),
-        _ => degree4_homogenization().0,
+        3 => degree3_homogenization().0,
+        4 => degree4_homogenization().0,
+        _ => unreachable!("slot degree {SLOT_DEGREE}"),
     };
 
     let mut roots_translations_inv = [0u64; DEGREE - NUM_SLOTS];
@@ -1150,6 +1281,61 @@ fn degree2_homogenization() -> [u64; DEGREE - NUM_SLOTS] {
         roots_translations[i] = unsafe { power_mod(SHIFT_FACTORS[i], t, MOD_Q) };
     }
     roots_translations
+}
+
+/// Degree-3 slots of the trinomial family, taken to `Z_p[Y]/(Y^3 - alpha)`. `alpha = zeta_0` has
+/// order `3 * NUM_SLOTS` and is not a cube (9 does not divide `p - 1`), and `zeta_i = alpha^k` with
+/// `k` prime to 6:
+///
+/// - `k = 1 mod 3`: `X -> c Y` with `c^3 = zeta_i / alpha`, so `(a0, a1, a2)` goes to
+///   `(a0, c a1, c^2 a2)`.
+/// - `k = 2 mod 3`: `X -> c Y^2` with `c^3 = zeta_i / alpha^2`, so `(a0, a1, a2)` goes to
+///   `(a0, alpha c^2 a2, c a1)`: parts 1 and 2 trade places, then scale by `alpha c^2` and `c`.
+///
+/// The cube root of a cube `x` is `x^e`, `e = 3^{-1} mod (p - 1) / 3`. Slot 0 has `c = 1`, so the
+/// map is the identity there. The slots are not aligned any further: the conjugate of a diagonal
+/// element (one FieldExtension in every homogenized slot) is in general not diagonal.
+fn degree3_homogenization() -> ([u64; DEGREE - NUM_SLOTS], Vec<usize>) {
+    use incomplete_rexl::goldilocks::{inv, mul, pow};
+    let alpha = CUBIC_SHIFT_FACTOR;
+    assert_eq!(SHIFT_FACTORS[0], alpha);
+    let order = 3 * NUM_SLOTS;
+    let mut powers = vec![1u64; order];
+    for k in 1..order {
+        powers[k] = mul(powers[k - 1], alpha);
+    }
+    // `(p - 1) / 3 = 1 mod 3`, so `3 e = 2 (p - 1) / 3 + 1`.
+    let e = (2 * ((MOD_Q - 1) / 3) + 1) / 3;
+    let alpha_inv = inv(alpha);
+
+    let mut factors = [0u64; DEGREE - NUM_SLOTS];
+    let mut inverted = Vec::new();
+    for i in 0..NUM_SLOTS {
+        let zeta = SHIFT_FACTORS[i];
+        let k = powers
+            .iter()
+            .position(|&p| p == zeta)
+            .expect("every zeta_i is a power of zeta_0");
+        assert!(k % 2 == 1 && k % 3 != 0, "zeta_{i} is not primitive");
+        let swap = k % 3 == 2;
+        let scale = match swap {
+            false => {
+                let c = pow(mul(zeta, alpha_inv), e);
+                [c, mul(c, c)]
+            }
+            true => {
+                let c = pow(mul(zeta, mul(alpha_inv, alpha_inv)), e);
+                [mul(alpha, mul(c, c)), c]
+            }
+        };
+        for r in 1..SLOT_DEGREE {
+            factors[(r - 1) * NUM_SLOTS + i] = scale[r - 1];
+        }
+        if swap {
+            inverted.push(i);
+        }
+    }
+    (factors, inverted)
 }
 
 /// Degree-4 slots. `alpha = zeta_0` has order `2 * NUM_SLOTS` and generates the 2-Sylow subgroup
@@ -1297,7 +1483,9 @@ impl FieldExtension {
 
 /// `a^{-1}` as `(b, d)`, `a b = d` in `Z_q`; for degree 4 through the tower `Z = Y^2`: with
 /// `a = A0 + Y A1`, `A0 = a0 + a2 Z`, `A1 = a1 + a3 Z`, `n = A0^2 - Z A1^2 = n0 + n1 Z`,
-/// `b = (A0 - Y A1)(n0 - n1 Z)` and `d = n0^2 - alpha n1^2`.
+/// `b = (A0 - Y A1)(n0 - n1 Z)` and `d = n0^2 - alpha n1^2`. For degree 3, `b` is the adjugate
+/// `(a0^2 - alpha a1 a2, alpha a2^2 - a0 a1, a1^2 - a0 a2)` of multiplication by `a` and `d` its
+/// determinant `a0 b0 + alpha (a1 b2 + a2 b1)`.
 #[inline(always)]
 fn adjugate(a: &[u64; SLOT_DEGREE]) -> ([u64; SLOT_DEGREE], u64) {
     let alpha = *FIELD_SHIFT_FACTOR;
@@ -1310,6 +1498,19 @@ fn adjugate(a: &[u64; SLOT_DEGREE]) -> ([u64; SLOT_DEGREE], u64) {
         return (
             std::array::from_fn(|k| b[k]),
             sub(mul(a0, a0), mul(alpha, mul(a1, a1))),
+        );
+    }
+    if SLOT_DEGREE == 3 {
+        let alpha = CUBIC_SHIFT_FACTOR;
+        let [a0, a1, a2]: [u64; 3] = std::array::from_fn(|i| a[i]);
+        let b = [
+            sub(mul(a0, a0), mul(alpha, mul(a1, a2))),
+            sub(mul(alpha, mul(a2, a2)), mul(a0, a1)),
+            sub(mul(a1, a1), mul(a0, a2)),
+        ];
+        return (
+            std::array::from_fn(|k| b[k]),
+            add(mul(a0, b[0]), mul(alpha, add(mul(a1, b[2]), mul(a2, b[1])))),
         );
     }
     let [a0, a1, a2, a3]: [u64; 4] = std::array::from_fn(|i| a[i]);
@@ -1350,9 +1551,10 @@ fn reduce_wide(x: u128) -> u64 {
 /// Product modulo `Y^4 - alpha` by two-level Karatsuba over the integers: `l`, `h`, `s` are the
 /// products of the low halves, high halves and half sums of `a = (a0 + a1 Y) + Y^2 (a2 + a3 Y)`,
 /// so every difference is a nonnegative sum of `a_i b_j` below `16 q^2`, reduced once per
-/// coefficient.
+/// coefficient. The sums of operands and of products need `q < 2^50`, which degree-4 slots have.
 #[inline(always)]
 fn degree4_mul(a: &[u64; SLOT_DEGREE], b: &[u64; SLOT_DEGREE]) -> [u64; SLOT_DEGREE] {
+    const { assert!(SLOT_DEGREE != 4 || LAZY_REDUCTION) };
     let product = |x: u64, y: u64| x as u128 * y as u128;
     let alpha = *FIELD_SHIFT_FACTOR as u128;
     let [a0, a1, a2, a3]: [u64; 4] = std::array::from_fn(|i| a[i]);
@@ -1371,6 +1573,20 @@ fn degree4_mul(a: &[u64; SLOT_DEGREE], b: &[u64; SLOT_DEGREE]) -> [u64; SLOT_DEG
     std::array::from_fn(|k| reduce_wide(low[k] + reduce_wide(high[k]) as u128 * alpha))
 }
 
+/// Product modulo `Y^3 - alpha` by Karatsuba over Goldilocks: degree-3 slots exist only in the
+/// trinomial family, whose modulus is `p`. `alpha` is the constant [`CUBIC_SHIFT_FACTOR`], so the
+/// two products by it are shifts.
+#[inline(always)]
+fn degree3_mul(a: &[u64; SLOT_DEGREE], b: &[u64; SLOT_DEGREE]) -> [u64; SLOT_DEGREE] {
+    const { assert!(SLOT_DEGREE != 3 || MOD_Q == incomplete_rexl::GOLDILOCKS_P) };
+    let c = incomplete_rexl::trinomial::cubic_mul(
+        std::array::from_fn(|i| a[i]),
+        std::array::from_fn(|i| b[i]),
+        CUBIC_SHIFT_FACTOR,
+    );
+    std::array::from_fn(|k| c[k])
+}
+
 impl Add for FieldExtension {
     type Output = Self;
 
@@ -1385,6 +1601,11 @@ impl Mul for FieldExtension {
     type Output = Self;
 
     fn mul(self, other: Self) -> Self {
+        if SLOT_DEGREE == 3 {
+            return Self {
+                coeffs: degree3_mul(&self.coeffs, &other.coeffs),
+            };
+        }
         if SLOT_DEGREE == 4 {
             return Self {
                 coeffs: degree4_mul(&self.coeffs, &other.coeffs),
@@ -1451,6 +1672,10 @@ impl<'a> SubAssign<(&'a FieldExtension, &'a FieldExtension)> for FieldExtension 
 
 impl<'a> MulAssign<&'a FieldExtension> for FieldExtension {
     fn mul_assign(&mut self, other: &'a FieldExtension) {
+        if SLOT_DEGREE == 3 {
+            self.coeffs = degree3_mul(&self.coeffs, &other.coeffs);
+            return;
+        }
         if SLOT_DEGREE == 4 {
             self.coeffs = degree4_mul(&self.coeffs, &other.coeffs);
             return;
@@ -1531,6 +1756,7 @@ impl SizeableProof for FieldExtension {
 
 #[cfg(test)]
 mod tests {
+    use crate::common::arithmetic::{centered_i64_from_u64_mod_q_scalar, reduce_signed_wide};
     use crate::common::init_common;
     use rand::SeedableRng;
 
@@ -1676,22 +1902,31 @@ mod tests {
         debug_assert_eq!(original.v, a.v);
     }
 
-    /// Schoolbook product modulo `Y^D - alpha` with `%` reductions.
-    fn field_extension_schoolbook(a: &FieldExtension, b: &FieldExtension) -> FieldExtension {
+    /// Schoolbook product modulo `X^D - zeta` with `%` reductions.
+    fn slot_schoolbook(
+        a: &[u64; SLOT_DEGREE],
+        b: &[u64; SLOT_DEGREE],
+        zeta: u64,
+    ) -> [u64; SLOT_DEGREE] {
         let q = MOD_Q as u128;
         let mut coeffs = [0u128; SLOT_DEGREE];
         for i in 0..SLOT_DEGREE {
             for j in 0..SLOT_DEGREE {
-                let term = a.coeffs[i] as u128 * b.coeffs[j] as u128 % q;
+                let term = a[i] as u128 * b[j] as u128 % q;
                 let (k, term) = match i + j < SLOT_DEGREE {
                     true => (i + j, term),
-                    false => (i + j - SLOT_DEGREE, term * *FIELD_SHIFT_FACTOR as u128 % q),
+                    false => (i + j - SLOT_DEGREE, term * zeta as u128 % q),
                 };
                 coeffs[k] = (coeffs[k] + term) % q;
             }
         }
+        coeffs.map(|c| c as u64)
+    }
+
+    /// Schoolbook product modulo `Y^D - alpha` with `%` reductions.
+    fn field_extension_schoolbook(a: &FieldExtension, b: &FieldExtension) -> FieldExtension {
         FieldExtension {
-            coeffs: coeffs.map(|c| c as u64),
+            coeffs: slot_schoolbook(&a.coeffs, &b.coeffs, *FIELD_SHIFT_FACTOR),
         }
     }
 
@@ -1795,9 +2030,14 @@ mod tests {
             .iter()
             .step_by(NUM_SLOTS)
             .all(|&f| f == 1));
-        if SLOT_DEGREE == 4 {
-            let inverted = INVERTED_SLOTS.len();
-            assert!(0 < inverted && inverted < NUM_SLOTS, "{inverted} inverted");
+        match SLOT_DEGREE {
+            2 => assert!(INVERTED_SLOTS.is_empty()),
+            // The roots whose exponent is 1 and 2 modulo 3 are as many.
+            3 => assert_eq!(INVERTED_SLOTS.len(), NUM_SLOTS / 2),
+            _ => {
+                let inverted = INVERTED_SLOTS.len();
+                assert!(0 < inverted && inverted < NUM_SLOTS, "{inverted} inverted");
+            }
         }
         for _ in 0..8 {
             let a = RingElement::random(Representation::IncompleteNTT);
@@ -1881,24 +2121,23 @@ mod tests {
             RingElement::random_bounded(Representation::Coefficients, 10),
         ];
 
-        let mut two_norm_squared = 0u64;
+        // The constant term of `x conj(x)` is `|x|^2` for `X^N + 1`, and
+        // `sum x_i^2 + sum_{i < n} x_i x_{i+n}` for `X^{2n} - X^n + 1`.
+        let mut two_norm_squared = 0i128;
         for e in vector.iter_mut() {
-            for coeff in e.v.iter() {
-                let centered = if *coeff > MOD_Q / 2 {
-                    MOD_Q - *coeff // Interpret as negative
-                } else {
-                    *coeff
-                };
-                two_norm_squared = unsafe {
-                    add_mod(
-                        two_norm_squared,
-                        multiply_mod(centered, centered, MOD_Q),
-                        MOD_Q,
-                    )
-                };
+            let centered: Vec<i128> =
+                e.v.iter()
+                    .map(|&c| centered_i64_from_u64_mod_q_scalar(c) as i128)
+                    .collect();
+            two_norm_squared += centered.iter().map(|c| c * c).sum::<i128>();
+            if RING_FAMILY == RingFamily::Trinomial {
+                two_norm_squared += (0..HALF_DEGREE)
+                    .map(|i| centered[i] * centered[i + HALF_DEGREE])
+                    .sum::<i128>();
             }
             e.to_representation(Representation::IncompleteNTT);
         }
+        let two_norm_squared = reduce_signed_wide(two_norm_squared, MOD_Q);
 
         let mut vector_conj = vector.clone();
         for e in vector_conj.iter_mut() {
@@ -1911,6 +2150,7 @@ mod tests {
             prod *= (e1, e2);
             inner_product += &prod;
         }
+        assert_eq!(inner_product.trace_over_degree(), two_norm_squared);
         inner_product.from_incomplete_ntt_to_strided_coefficients();
         inner_product.from_strided_coefficients_to_coefficients();
         let ct = inner_product.v[0];
@@ -1938,21 +2178,35 @@ mod tests {
         debug_assert_eq!(a, original);
     }
 
+    /// `Tr(x)/DEGREE`: `x_0` for `X^N + 1`, `x_0 + x_n / 2` for `X^{2n} - X^n + 1`.
     #[test]
-    fn test_constant_term_from_incomplete_ntt() {
+    fn test_trace_over_degree() {
         init_common();
 
-        let mut a = RingElement::random(Representation::IncompleteNTT);
-        let computed_constant_term = a.constant_term_from_incomplete_ntt();
-        a.from_incomplete_ntt_to_strided_coefficients();
-        a.from_strided_coefficients_to_coefficients();
-        let expected_constant_term = a.v[0];
-
-        debug_assert_eq!(expected_constant_term, computed_constant_term % MOD_Q);
+        for _ in 0..4 {
+            let mut a = RingElement::random(Representation::IncompleteNTT);
+            let computed = a.trace_over_degree();
+            a.from_incomplete_ntt_to_strided_coefficients();
+            a.from_strided_coefficients_to_coefficients();
+            let expected = match RING_FAMILY {
+                RingFamily::PowerOfTwo => a.v[0],
+                RingFamily::Trinomial => unsafe {
+                    add_mod(
+                        a.v[0],
+                        multiply_mod(a.v[HALF_DEGREE], inv_mod(2, MOD_Q), MOD_Q),
+                        MOD_Q,
+                    )
+                },
+            };
+            assert!(computed < MOD_Q);
+            assert_eq!(expected, computed);
+        }
     }
 
     /// Verifies that the fused incomplete-NTT multiplication kernel produces
     /// bit-identical results to the original separate-call implementation.
+    /// Not for the trinomial family: the kernel is the degree-2 slot product of `X^N + 1`.
+    #[cfg(not(rokoko_family = "trinomial"))]
     #[test]
     fn test_fused_incomplete_ntt_mult_matches_separate() {
         init_common();
@@ -2103,5 +2357,327 @@ mod tests {
         let one = RingElement::one(Representation::HomogenizedFieldExtensions);
         let one_inv = one.inverse();
         assert_eq!(one.v, one_inv.v, "1^{{-1}} should equal 1");
+    }
+
+    /// The slot product is the product modulo `X^D - zeta_i` slot by slot.
+    #[test]
+    fn test_slot_product_matches_schoolbook() {
+        init_common();
+        for _ in 0..4 {
+            let a = RingElement::random(Representation::IncompleteNTT);
+            let b = RingElement::random(Representation::IncompleteNTT);
+            let c = &a * &b;
+            let slot = |x: &RingElement, i: usize| -> [u64; SLOT_DEGREE] {
+                std::array::from_fn(|r| x.v[r * NUM_SLOTS + i])
+            };
+            for i in 0..NUM_SLOTS {
+                let expected = slot_schoolbook(&slot(&a, i), &slot(&b, i), SHIFT_FACTORS[i]);
+                assert_eq!(slot(&c, i), expected, "slot {i}");
+            }
+        }
+    }
+
+    /// The slot dot products against sums of slot products.
+    #[test]
+    fn test_dot_products_match_sums_of_products() {
+        init_common();
+        let a: Vec<RingElement> = (0..6)
+            .map(|_| RingElement::random(Representation::IncompleteNTT))
+            .collect();
+        let b: Vec<RingElement> = (0..9)
+            .map(|_| RingElement::random(Representation::IncompleteNTT))
+            .collect();
+        let mut acc = RingElement::random(Representation::IncompleteNTT);
+        let mut expected = acc.clone();
+        for k in 0..3 {
+            expected += &(&a[2 * k] * &b[3 * k]);
+        }
+        incomplete_ntt_dot_into(&mut acc, &a, 2, &b, 3, 3);
+        assert_eq!(acc, expected);
+
+        let mut results = vec![RingElement::random(Representation::IncompleteNTT); 2];
+        let mut expected = results.clone();
+        for (o, expected) in expected.iter_mut().enumerate() {
+            for k in 0..3 {
+                *expected += &(&a[k] * &b[3 * k + o]);
+            }
+        }
+        incomplete_ntt_dot_many_into(&mut results, &a, 1, &b, 3, 3);
+        assert_eq!(results, expected);
+    }
+
+    /// The trinomial ring `Z_p[X]/(X^96 - X^48 + 1)` against the coefficient-domain reference
+    /// vectors of the backend, and the constants its homogenized slots are built on.
+    #[cfg(rokoko_family = "trinomial")]
+    mod trinomial {
+        use super::*;
+        use crate::common::arithmetic::field_to_ring_element;
+        use incomplete_rexl::goldilocks;
+
+        const VECTORS: &str = include_str!("../../incomplete-rexl/tests/vectors/trinomial_k5.txt");
+        const _: () = assert!(DEGREE == 96);
+
+        fn vectors() -> impl Iterator<Item = (&'static str, Vec<u64>)> {
+            VECTORS
+                .lines()
+                .map(|line| line.split('#').next().unwrap().trim())
+                .filter(|line| !line.is_empty())
+                .map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let op = fields.next().unwrap();
+                    let numbers = fields
+                        .map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).unwrap())
+                        .collect();
+                    (op, numbers)
+                })
+        }
+
+        fn element(coefficients: &[u64]) -> RingElement {
+            let mut element = RingElement::new(Representation::Coefficients);
+            element.v.copy_from_slice(coefficients);
+            element
+        }
+
+        fn in_representation(x: &RingElement, representation: Representation) -> RingElement {
+            let mut x = x.clone();
+            x.to_representation(representation);
+            x
+        }
+
+        /// The exponents `k` of the slot roots `4^k`, in the order of the slot transform.
+        const EXPONENTS: [u64; NUM_SLOTS] = [
+            1, 49, 25, 73, 13, 61, 37, 85, 7, 55, 31, 79, 19, 67, 43, 91, 5, 53, 29, 77, 17, 65,
+            41, 89, 11, 59, 35, 83, 23, 71, 47, 95,
+        ];
+
+        #[test]
+        fn ring_vectors() {
+            init_common();
+            let mut counts = std::collections::BTreeMap::new();
+            for (op, v) in vectors() {
+                match op {
+                    "mul" => {
+                        let (a, b) = (element(&v[..DEGREE]), element(&v[DEGREE..2 * DEGREE]));
+                        let expected = &v[2 * DEGREE..];
+                        let mut naive = RingElement::new(Representation::Coefficients);
+                        naive_polynomial_multiplication(&mut naive, &a, &b);
+                        assert_eq!(naive.v, expected);
+                        let ntt = &in_representation(&a, Representation::IncompleteNTT)
+                            * &in_representation(&b, Representation::IncompleteNTT);
+                        assert_eq!(
+                            in_representation(&ntt, Representation::Coefficients).v,
+                            expected
+                        );
+                        let mut homogenized =
+                            RingElement::new(Representation::HomogenizedFieldExtensions);
+                        incomplete_ntt_multiplication_homogenized(
+                            &mut homogenized,
+                            &in_representation(&a, Representation::HomogenizedFieldExtensions),
+                            &in_representation(&b, Representation::HomogenizedFieldExtensions),
+                        );
+                        let back = in_representation(&homogenized, Representation::Coefficients);
+                        assert_eq!(back.v, expected);
+                    }
+                    "conj" => {
+                        let (a, expected) = (element(&v[..DEGREE]), &v[DEGREE..]);
+                        let mut reference = a.v;
+                        conjugate_coefficients(&mut reference);
+                        assert_eq!(reference, expected);
+                        let mut ntt = in_representation(&a, Representation::IncompleteNTT);
+                        ntt.conjugate_in_place();
+                        assert_eq!(
+                            in_representation(&ntt, Representation::Coefficients).v,
+                            expected
+                        );
+                    }
+                    "trace" => {
+                        let a = in_representation(
+                            &element(&v[..DEGREE]),
+                            Representation::IncompleteNTT,
+                        );
+                        assert_eq!(a.trace_over_degree(), v[DEGREE]);
+                    }
+                    // `X^h + X^{-h}`, `h = NUM_SLOTS`.
+                    "tau" => {
+                        let mut tau = [0u64; DEGREE];
+                        tau[NUM_SLOTS] = 1;
+                        conjugate_coefficients(&mut tau);
+                        tau[NUM_SLOTS] += 1;
+                        assert_eq!(tau, &v[..]);
+                    }
+                    "eval" => {
+                        let (eta, a) = (v[0], element(&v[1..1 + DEGREE]));
+                        let i = SHIFT_FACTORS.iter().position(|&z| z == eta).unwrap();
+                        let a = in_representation(&a, Representation::IncompleteNTT);
+                        let slot: Vec<u64> = (0..3).map(|r| a.v[r * NUM_SLOTS + i]).collect();
+                        assert_eq!(slot, &v[1 + DEGREE..]);
+                    }
+                    _ => panic!("unknown op {op}"),
+                }
+                *counts.entry(op).or_insert(0) += 1;
+            }
+            let expected = [
+                ("conj", 10),
+                ("eval", 5),
+                ("mul", 12),
+                ("tau", 1),
+                ("trace", 7),
+            ];
+            assert_eq!(counts.into_iter().collect::<Vec<_>>(), expected);
+        }
+
+        /// Slot `i` has root `4^{e_i}`, with the exponents in the order of the slot transform:
+        /// `e_0 = 1`, and each halving of the blocks appends `e -> e + 48` (`4^48 = -1`). They
+        /// are the 32 primitive 96th roots of unity, and slot 0 has `alpha = 4`.
+        #[test]
+        fn slot_roots_are_the_powers_of_four_in_transform_order() {
+            init_common();
+            for (i, &e) in EXPONENTS.iter().enumerate() {
+                assert_eq!(SHIFT_FACTORS[i], goldilocks::pow(4, e), "slot {i}");
+                assert!(e % 2 == 1 && e % 3 != 0);
+            }
+            let mut sorted = EXPONENTS;
+            sorted.sort();
+            assert!(sorted.windows(2).all(|pair| pair[0] < pair[1]));
+            assert_eq!(*FIELD_SHIFT_FACTOR, 4);
+            assert_eq!(CUBIC_SHIFT_FACTOR, 4);
+            assert_eq!(goldilocks::pow(4, 48), MOD_Q - 1);
+            // The inverted slots are those with `e_i = 2 mod 3`.
+            let inverted: Vec<usize> = (0..NUM_SLOTS).filter(|&i| EXPONENTS[i] % 3 == 2).collect();
+            assert_eq!(*INVERTED_SLOTS, inverted);
+            assert_eq!(inverted, (NUM_SLOTS / 2..NUM_SLOTS).collect::<Vec<_>>());
+        }
+
+        /// The homogenization factors of slot `i`, `zeta_i = 4^k`: with `c = x^e`,
+        /// `e = 3^{-1} mod (p - 1) / 3`, parts 1 and 2 scale by `c` and `c^2` for `x = zeta_i / 4`
+        /// (`k = 1 mod 3`), and trade places and scale by `4 c^2` and `c` for `x = zeta_i / 16`
+        /// (`k = 2 mod 3`). `c` is the cube root of `x` that is itself a cube.
+        #[test]
+        fn homogenization_factors_are_the_cube_roots_by_exponentiation() {
+            init_common();
+            const E: u64 = 0x38e3_8e38_aaaa_aaab;
+            let cofactor = (MOD_Q - 1) / 3;
+            assert_eq!(3 * E as u128 % cofactor as u128, 1);
+            let factor =
+                |r: usize, i: usize| NORMALIZE_INCOMPLETE_NTT_FACTORS[(r - 1) * NUM_SLOTS + i];
+            for (i, &k) in EXPONENTS.iter().enumerate() {
+                let inverted = k % 3 == 2;
+                let x = goldilocks::pow(4, if inverted { k - 2 } else { k - 1 });
+                let c = goldilocks::pow(x, E);
+                assert_eq!(goldilocks::pow(c, 3), x, "slot {i}");
+                assert_eq!(goldilocks::pow(c, cofactor), 1, "slot {i}");
+                let c2 = goldilocks::mul(c, c);
+                let expected = match inverted {
+                    true => [goldilocks::mul(4, c2), c],
+                    false => [c, c2],
+                };
+                assert_eq!([factor(1, i), factor(2, i)], expected, "slot {i}");
+                assert_eq!(INVERTED_SLOTS.contains(&i), inverted, "slot {i}");
+            }
+            assert_eq!([factor(1, 0), factor(2, 0)], [1, 1]);
+        }
+
+        /// Homogenization is a ring isomorphism onto `F_p[Y]/(Y^3 - 4)` in each of the 32 slots:
+        /// it is invertible, the identity on slot 0, and takes the product of the ring, computed
+        /// on coefficients, to the schoolbook product modulo `Y^3 - 4` in every slot.
+        #[test]
+        fn homogenization_is_multiplicative_on_every_slot() {
+            init_common();
+            let homogenized = |x: &RingElement| {
+                in_representation(x, Representation::HomogenizedFieldExtensions)
+                    .split_into_field_extensions()
+            };
+            for _ in 0..8 {
+                let a = RingElement::random(Representation::Coefficients);
+                let b = RingElement::random(Representation::Coefficients);
+                let mut product = RingElement::new(Representation::Coefficients);
+                naive_polynomial_multiplication(&mut product, &a, &b);
+                let (a_h, b_h, product_h) =
+                    (homogenized(&a), homogenized(&b), homogenized(&product));
+                for i in 0..NUM_SLOTS {
+                    assert_eq!(
+                        slot_schoolbook(&a_h[i].coeffs, &b_h[i].coeffs, 4),
+                        product_h[i].coeffs,
+                        "slot {i}"
+                    );
+                }
+                let ntt = in_representation(&a, Representation::IncompleteNTT);
+                assert_eq!(a_h[0], ntt.slot_zero());
+                let back = in_representation(
+                    &in_representation(&a, Representation::HomogenizedFieldExtensions),
+                    Representation::Coefficients,
+                );
+                assert_eq!(back, a);
+            }
+        }
+
+        /// The field embeds in the ring as the diagonal (one FieldExtension in every homogenized
+        /// slot), and its sums, products and inverses are those of the ring.
+        #[test]
+        fn field_extension_arithmetic_is_ring_arithmetic_on_the_diagonal() {
+            init_common();
+            let embed = |f: &FieldExtension| {
+                in_representation(&field_to_ring_element(f), Representation::Coefficients)
+            };
+            let one = RingElement::constant(1, Representation::Coefficients);
+            assert_eq!(embed(&FieldExtension::from_base(1)), one);
+            assert_eq!(
+                embed(&FieldExtension::from_base(MOD_Q - 5)),
+                RingElement::constant(MOD_Q - 5, Representation::Coefficients)
+            );
+            let mut rng = rand::rngs::StdRng::seed_from_u64(13);
+            for _ in 0..16 {
+                let [f, g]: [FieldExtension; 2] = std::array::from_fn(|_| FieldExtension {
+                    coeffs: std::array::from_fn(|_| rng.random_range(0..MOD_Q)),
+                });
+                let (f_ring, g_ring) = (embed(&f), embed(&g));
+                let mut sum = RingElement::new(Representation::Coefficients);
+                addition(&mut sum, &f_ring, &g_ring);
+                assert_eq!(embed(&(f + g)), sum);
+                let mut product = RingElement::new(Representation::Coefficients);
+                naive_polynomial_multiplication(&mut product, &f_ring, &g_ring);
+                assert_eq!(embed(&(f * g)), product);
+                naive_polynomial_multiplication(&mut product, &f_ring, &embed(&f.inverse()));
+                assert_eq!(product, one);
+            }
+        }
+
+        /// The products by `alpha` in the degree-3 multiplication and inverse are those of the
+        /// schoolbook product modulo `Y^3 - 4`.
+        #[test]
+        fn field_extension_arithmetic_is_modulo_y_cubed_minus_four() {
+            init_common();
+            let y = FieldExtension { coeffs: [0, 1, 0] };
+            assert_eq!(y * y * y, FieldExtension::from_base(4));
+            let mut rng = rand::rngs::StdRng::seed_from_u64(19);
+            for _ in 0..64 {
+                let a = FieldExtension {
+                    coeffs: std::array::from_fn(|_| match rng.random_range(0..4) {
+                        0 => MOD_Q - 1 - rng.random_range(0..4),
+                        _ => rng.random_range(0..MOD_Q),
+                    }),
+                };
+                let b = FieldExtension {
+                    coeffs: std::array::from_fn(|_| rng.random_range(0..MOD_Q)),
+                };
+                assert_eq!((a * b).coeffs, slot_schoolbook(&a.coeffs, &b.coeffs, 4));
+                assert_eq!(a * a.inverse(), FieldExtension::from_base(1));
+            }
+        }
+
+        /// The slot transform reads any `u64` modulo `p`: `RingElement::all` and `constant` keep
+        /// their value unreduced.
+        #[test]
+        fn incomplete_ntt_reduces_on_load() {
+            init_common();
+            let wide = RingElement::all(u64::MAX, Representation::IncompleteNTT);
+            let reduced = RingElement::all(u64::MAX - MOD_Q, Representation::IncompleteNTT);
+            assert_eq!(wide, reduced);
+            let wide = RingElement::constant(MOD_Q + 5, Representation::HomogenizedFieldExtensions);
+            assert_eq!(
+                wide,
+                RingElement::constant(5, Representation::HomogenizedFieldExtensions)
+            );
+        }
     }
 }

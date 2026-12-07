@@ -72,7 +72,9 @@ pub fn intermediate_sumcheck_verifier(
     let mut combination = vec![RingElement::zero(Representation::IncompleteNTT); num_sumchecks];
     hash_wrapper.sample_ring_element_vec_into(&mut combination);
 
-    let norm_ct = proof.norm_claim.constant_term_from_incomplete_ntt();
+    // `Tr/phi` of `<w, conj w>`, the squared canonical norm of `w` over the degree: the constant
+    // term for `X^N + 1`, and what bounds the norm in either family.
+    let norm_ct = proof.norm_claim.trace_over_degree();
     assert_norm_bounded(
         "norm claim via inner-product (intermediate)",
         (norm_ct as f64).sqrt(),

@@ -98,7 +98,66 @@ pub fn claim_over_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::config::MOD_Q;
+    use crate::common::{arithmetic::signed_mod_q, hash::HashWrapper};
+
+    /// The two rows of an opening below the root. A sumcheck ends at a point `r` of field
+    /// challenges with `z_0 = MLE[w](r)` and `z_1 = MLE[conj w](r)`, and the next round opens `w`
+    /// at `r` for `z_0` and at `conj(r)` for `conj(z_1)`. Conjugation is a ring automorphism, so
+    /// the second claim holds whether or not it fixes `r`. In the trinomial family it does not:
+    /// the conjugate of a field challenge is not even a field element.
+    #[test]
+    fn the_conjugate_row_opens_the_witness_at_the_conjugate_of_the_second_claim() {
+        crate::common::init_common();
+        let (height, width) = (8, 4);
+        let data: Vec<RingElement> = (0..height * width)
+            .map(|_| RingElement::random(Representation::IncompleteNTT))
+            .collect();
+        let conjugated = VerticallyAlignedMatrix {
+            data: data.iter().map(|w| w.conjugate()).collect(),
+            height,
+            width,
+            used_cols: width,
+        };
+        let witness = VerticallyAlignedMatrix {
+            data,
+            height,
+            width,
+            used_cols: width,
+        };
+        let mut hash_wrapper = HashWrapper::new();
+        let mut point = vec![RingElement::zero(Representation::IncompleteNTT); 5];
+        for r in point.iter_mut() {
+            hash_wrapper.sample_ring_element_ntt_slots_into(r);
+            #[cfg(rokoko_family = "trinomial")]
+            {
+                let mut conjugate = r.conjugate();
+                conjugate.to_representation(Representation::HomogenizedFieldExtensions);
+                let slots = conjugate.split_into_field_extensions();
+                assert!(slots.iter().any(|slot| *slot != slots[0]));
+            }
+        }
+        let (outer, inner) = point.split_at(width.ilog2() as usize);
+        let rows = evaluation_point_to_structured_row;
+        let conjugate_rows = evaluation_point_to_structured_row_conjugate;
+
+        let z_1 = claim(&conjugated, &rows(inner), &rows(outer));
+        let at_conjugate = claim(&witness, &conjugate_rows(inner), &conjugate_rows(outer));
+        assert_eq!(at_conjugate, z_1.conjugate());
+
+        // The same two rows through `open_at`, as the prover opens them.
+        let opening = open_at(
+            &witness,
+            &[rows(inner), conjugate_rows(inner)],
+            &[rows(outer), conjugate_rows(outer)],
+            false,
+        );
+        let outer_row = &opening.evaluation_points_outer[1].preprocessed_row;
+        let mut folded = RingElement::zero(Representation::IncompleteNTT);
+        for col in 0..width {
+            folded += &(&opening.rhs[(1, col)] * &outer_row[col]);
+        }
+        assert_eq!(folded, z_1.conjugate());
+    }
 
     #[test]
     fn test_opening() {
@@ -158,96 +217,96 @@ mod tests {
         debug_assert_eq!(
             opening.rhs[(0, 0)],
             RingElement::constant(
-                (MOD_Q as i64
-                    + ((1 - 17) * (1 - 18) * 1
+                signed_mod_q(
+                    (1 - 17) * (1 - 18) * 1
                         + (1 - 17) * (18) * 2
                         + (17) * (1 - 18) * 3
-                        + (17) * (18) * 4)) as u64
-                    % MOD_Q,
+                        + (17) * (18) * 4
+                ),
                 Representation::IncompleteNTT
             )
         );
         debug_assert_eq!(
             opening.rhs[(0, 1)],
             RingElement::constant(
-                (MOD_Q as i64
-                    + ((1 - 17) * (1 - 18) * 5
+                signed_mod_q(
+                    (1 - 17) * (1 - 18) * 5
                         + (1 - 17) * (18) * 6
                         + (17) * (1 - 18) * 7
-                        + (17) * (18) * 8)) as u64
-                    % MOD_Q,
+                        + (17) * (18) * 8
+                ),
                 Representation::IncompleteNTT
             )
         );
         debug_assert_eq!(
             opening.rhs[(0, 2)],
             RingElement::constant(
-                (MOD_Q as i64
-                    + ((1 - 17) * (1 - 18) * 9
+                signed_mod_q(
+                    (1 - 17) * (1 - 18) * 9
                         + (1 - 17) * (18) * 10
                         + (17) * (1 - 18) * 11
-                        + (17) * (18) * 12)) as u64
-                    % MOD_Q,
+                        + (17) * (18) * 12
+                ),
                 Representation::IncompleteNTT
             )
         );
         debug_assert_eq!(
             opening.rhs[(0, 3)],
             RingElement::constant(
-                (MOD_Q as i64
-                    + ((1 - 17) * (1 - 18) * 13
+                signed_mod_q(
+                    (1 - 17) * (1 - 18) * 13
                         + (1 - 17) * (18) * 14
                         + (17) * (1 - 18) * 15
-                        + (17) * (18) * 16)) as u64
-                    % MOD_Q,
+                        + (17) * (18) * 16
+                ),
                 Representation::IncompleteNTT
             )
         );
         debug_assert_eq!(
             opening.rhs[(1, 0)],
             RingElement::constant(
-                (MOD_Q as i64
-                    + ((1 - 19) * (1 - 20) * 1
+                signed_mod_q(
+                    (1 - 19) * (1 - 20) * 1
                         + (1 - 19) * (20) * 2
                         + (19) * (1 - 20) * 3
-                        + (19) * (20) * 4)) as u64
-                    % MOD_Q,
+                        + (19) * (20) * 4
+                ),
                 Representation::IncompleteNTT
             )
         );
         debug_assert_eq!(
             opening.rhs[(1, 1)],
             RingElement::constant(
-                (MOD_Q as i64
-                    + ((1 - 19) * (1 - 20) * 5
+                signed_mod_q(
+                    (1 - 19) * (1 - 20) * 5
                         + (1 - 19) * (20) * 6
                         + (19) * (1 - 20) * 7
-                        + (19) * (20) * 8)) as u64
-                    % MOD_Q,
+                        + (19) * (20) * 8
+                ),
                 Representation::IncompleteNTT
             )
         );
         debug_assert_eq!(
             opening.rhs[(1, 2)],
             RingElement::constant(
-                (MOD_Q as i64
-                    + ((1 - 19) * (1 - 20) * 9
+                signed_mod_q(
+                    (1 - 19) * (1 - 20) * 9
                         + (1 - 19) * (20) * 10
                         + (19) * (1 - 20) * 11
-                        + (19) * (20) * 12)) as u64
-                    % MOD_Q,
+                        + (19) * (20) * 12
+                ),
                 Representation::IncompleteNTT
             )
         );
         debug_assert_eq!(
             opening.rhs[(1, 3)],
             RingElement::constant(
-                (MOD_Q as i64
-                    + ((1 - 19) * (1 - 20) * 13
+                signed_mod_q(
+                    (1 - 19) * (1 - 20) * 13
                         + (1 - 19) * (20) * 14
                         + (19) * (1 - 20) * 15
-                        + (19) * (20) * 16)) as u64
-                    % MOD_Q,
+                        + (19) * (20) * 16
+                ),
                 Representation::IncompleteNTT
             )
         );

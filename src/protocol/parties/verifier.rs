@@ -1,6 +1,6 @@
 use crate::{
     common::{
-        arithmetic::precompute_structured_values_fast,
+        arithmetic::{precompute_structured_values_fast, LAZY_REDUCTION},
         config::{DEGREE, MOD_Q, NOF_BATCHES},
         hash::HashWrapper,
         matrix::{HorizontallyAlignedMatrix, VerticallyAlignedMatrix},
@@ -410,8 +410,9 @@ pub fn verifier_round_intermediate(
                     }
                 }
 
-                let ct = round_proof.batched_projection_image[(i, col)]
-                    .constant_term_from_incomplete_ntt();
+                // `Tr/phi` of the batched image, its constant term for `X^N + 1`: `j_batched`
+                // holds the projection rows lifted through the trace-dual basis.
+                let ct = round_proof.batched_projection_image[(i, col)].trace_over_degree();
                 assert_eq!(ct, expected_ct);
             }
         }
@@ -547,6 +548,38 @@ pub fn verifier_round_intermediate(
         }
         _ => panic!("Next round proof and config type mismatch."),
     }
+}
+
+/// `Σ_j <c_1[DEGREE j..], cf(image[(j, col)])> mod q`, which `Tr/phi` of the batched projection
+/// image of column `col` must equal. `EXACT` reduces every addition; without it the residues are
+/// added unreduced, which fits the `u64` under `LAZY_REDUCTION` only.
+#[inline(always)]
+fn batched_image_sum<const EXACT: bool>(
+    c_1_values: &[u64],
+    image: &VerticallyAlignedMatrix<RingElement>,
+    col: usize,
+    temp: &mut RingElement,
+) -> u64 {
+    let mut expected_ct = 0;
+    for j in 0..c_1_values.len() / DEGREE {
+        unsafe {
+            eltwise_mult_mod(
+                temp.v.as_mut_ptr(),
+                c_1_values.as_ptr().add(DEGREE * j),
+                image[(j, col)].v.as_ptr(),
+                DEGREE as u64,
+                MOD_Q,
+            );
+        }
+        for l in 0..DEGREE {
+            // TODO: vectorize
+            expected_ct = match EXACT {
+                false => expected_ct + temp.v[l],
+                true => unsafe { add_mod(expected_ct, temp.v[l], MOD_Q) },
+            };
+        }
+    }
+    expected_ct % MOD_Q
 }
 
 #[tracing::instrument(skip_all, name = "verifier_round_simple")]
@@ -735,26 +768,15 @@ pub fn verifier_round_simple(
         );
 
         for k in 0..config.witness_width {
-            let mut expected_ct = 0;
-            for j in 0..c_1_values.len() / DEGREE {
-                unsafe {
-                    eltwise_mult_mod(
-                        temp.v.as_mut_ptr(),
-                        c_1_values.as_ptr().add(DEGREE * j),
-                        round_proof.projection_image_ct[(j, k)].v.as_ptr(),
-                        DEGREE as u64,
-                        MOD_Q,
-                    );
-                }
-                for l in 0..DEGREE {
-                    // TODO: vectorize
-                    expected_ct += temp.v[l];
-                }
-            }
-            expected_ct %= MOD_Q;
+            let expected_ct = batched_image_sum::<{ !LAZY_REDUCTION }>(
+                &c_1_values,
+                &round_proof.projection_image_ct,
+                k,
+                &mut temp,
+            );
 
-            let ct =
-                round_proof.batched_projection_image[(i, k)].constant_term_from_incomplete_ntt();
+            // `Tr/phi`, the constant term for `X^N + 1`; see the intermediate check above.
+            let ct = round_proof.batched_projection_image[(i, k)].trace_over_degree();
             assert_eq!(ct, expected_ct);
         }
     }
@@ -1064,4 +1086,56 @@ fn check_simple_round_shape(
         claims,
         config.witness_width,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The simple round's expected trace against the definition, with every addition reduced and,
+    /// where the modulus allows it, with one reduction at the end.
+    #[test]
+    fn batched_image_sums_match_the_definition() {
+        let (height, width) = (2, 3);
+        let mut data: Vec<RingElement> = (0..height * width)
+            .map(|_| RingElement::random(Representation::Coefficients))
+            .collect();
+        data[0] = RingElement::all(MOD_Q - 1, Representation::Coefficients);
+        let image = VerticallyAlignedMatrix {
+            data,
+            width,
+            height,
+            used_cols: width,
+        };
+        let mut hash_wrapper = HashWrapper::new();
+        let c_1_values: Vec<u64> = (0..height * DEGREE)
+            .map(|i| match i % 4 {
+                0 => MOD_Q - 1,
+                _ => hash_wrapper.sample_u64_mod_q(),
+            })
+            .collect();
+        let mut temp = RingElement::zero(Representation::Coefficients);
+        for col in 0..width {
+            let mut expected = 0u128;
+            for j in 0..height {
+                for l in 0..DEGREE {
+                    let term = c_1_values[DEGREE * j + l] as u128 * image[(j, col)].v[l] as u128;
+                    expected = (expected + term) % MOD_Q as u128;
+                }
+            }
+            let expected = expected as u64;
+            assert_eq!(
+                batched_image_sum::<true>(&c_1_values, &image, col, &mut temp),
+                expected,
+                "column {col}"
+            );
+            if LAZY_REDUCTION {
+                assert_eq!(
+                    batched_image_sum::<false>(&c_1_values, &image, col, &mut temp),
+                    expected,
+                    "column {col}"
+                );
+            }
+        }
+    }
 }

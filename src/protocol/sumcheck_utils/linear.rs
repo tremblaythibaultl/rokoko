@@ -20,7 +20,7 @@ use crate::{
 };
 
 #[cfg(test)]
-use crate::common::{config::MOD_Q, structured_row::PreprocessedRow};
+use crate::common::{arithmetic::signed_mod_q, structured_row::PreprocessedRow};
 
 enum Source<E: 'static> {
     Caller(&'static [E]),
@@ -46,12 +46,16 @@ struct Borrowed<E: 'static> {
 
 const BORROW_MIN_LEN: usize = 1024;
 
+// Outside the tests only SNARK mode views a table through its conjugate, and the trinomial family
+// has no SNARK mode.
 #[cfg(any(test, feature = "unsafe-sumcheck"))]
+#[cfg_attr(rokoko_family = "trinomial", allow(dead_code))]
 fn ring_conjugate(x: &RingElement, out: &mut RingElement) {
     x.conjugate_into(out)
 }
 
 #[cfg(any(test, feature = "unsafe-sumcheck"))]
+#[cfg_attr(rokoko_family = "trinomial", allow(dead_code))]
 impl LinearSumcheck<RingElement> {
     pub(crate) unsafe fn conjugate_of(data: &[RingElement], non_zero_end: usize) -> Self {
         let mut table = unsafe { Self::from_borrowed(data, non_zero_end, Some(ring_conjugate)) };
@@ -1163,15 +1167,16 @@ mod tests {
         debug_assert_eq!(
             sumcheck.data[0],
             RingElement::constant(
-                (MOD_Q as i64
-                    + 1 * (1 - 524) * (1 - 1337) * (1 - 42)
-                    + 2 * 524 * (1 - 1337) * (1 - 42)
-                    + 3 * (1 - 524) * 1337 * (1 - 42)
-                    + 4 * 524 * 1337 * (1 - 42)
-                    + 5 * (1 - 524) * (1 - 1337) * 42
-                    + 6 * 524 * (1 - 1337) * 42
-                    + 7 * (1 - 524) * 1337 * 42
-                    + 8 * 524 * 1337 * 42) as u64,
+                signed_mod_q(
+                    1 * (1 - 524) * (1 - 1337) * (1 - 42)
+                        + 2 * 524 * (1 - 1337) * (1 - 42)
+                        + 3 * (1 - 524) * 1337 * (1 - 42)
+                        + 4 * 524 * 1337 * (1 - 42)
+                        + 5 * (1 - 524) * (1 - 1337) * 42
+                        + 6 * 524 * (1 - 1337) * 42
+                        + 7 * (1 - 524) * 1337 * 42
+                        + 8 * 524 * 1337 * 42
+                ),
                 Representation::IncompleteNTT
             )
         )
@@ -1340,15 +1345,16 @@ mod tests {
         debug_assert_eq!(
             sumcheck.final_evaluations(),
             &RingElement::constant(
-                (MOD_Q as i64
-                    + 1 * (1 - 524) * (1 - 1337) * (1 - 42)
-                    + 2 * 524 * (1 - 1337) * (1 - 42)
-                    + 3 * (1 - 524) * 1337 * (1 - 42)
-                    + 4 * 524 * 1337 * (1 - 42)
-                    + 5 * (1 - 524) * (1 - 1337) * 42
-                    + 6 * 524 * (1 - 1337) * 42
-                    + 7 * (1 - 524) * 1337 * 42
-                    + 8 * 524 * 1337 * 42) as u64,
+                signed_mod_q(
+                    1 * (1 - 524) * (1 - 1337) * (1 - 42)
+                        + 2 * 524 * (1 - 1337) * (1 - 42)
+                        + 3 * (1 - 524) * 1337 * (1 - 42)
+                        + 4 * 524 * 1337 * (1 - 42)
+                        + 5 * (1 - 524) * (1 - 1337) * 42
+                        + 6 * 524 * (1 - 1337) * 42
+                        + 7 * (1 - 524) * 1337 * 42
+                        + 8 * 524 * 1337 * 42
+                ),
                 Representation::IncompleteNTT
             )
         );

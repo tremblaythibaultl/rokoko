@@ -2,8 +2,8 @@ use std::any::Any;
 
 use crate::{
     common::{
-        arithmetic::{precompute_structured_values_fast, HALF_WAY_MOD_Q_RING_CF},
-        config::{DEGREE, MOD_Q, NOF_BATCHES},
+        arithmetic::{precompute_structured_values_fast, HALF_WAY_MOD_Q_RING_CF, LAZY_REDUCTION},
+        config::{RingFamily, DEGREE, MOD_Q, NOF_BATCHES, RING_FAMILY},
         hash::HashWrapper,
         matrix::{HorizontallyAlignedMatrix, VerticallyAlignedMatrix},
         projection_matrix::ProjectionMatrix,
@@ -37,6 +37,9 @@ pub fn compute_j_batched(
     // ring elements.  Each ring element j_batched[i] accumulates:
     //   j_batched[i][d] = Σ_k  c_1[k] · J_embedded[k, i·DEGREE + d]
     // where J_embedded is the dual-embedded projection matrix.
+    if !LAZY_REDUCTION {
+        return compute_j_batched_exact(projection_matrix, c_1_values);
+    }
     let inner_width_ring =
         projection_matrix.projection_ratio * (projection_matrix.projection_height / DEGREE);
     let mut j_batched = vec![RingElement::zero(Representation::IncompleteNTT); inner_width_ring];
@@ -151,10 +154,40 @@ pub fn compute_j_batched(
     j_batched
 }
 
+/// [`compute_j_batched`] for moduli past `LAZY_REDUCTION`, an exact reference path: the column
+/// sums `s = c_1^T J` in `i128`, then their lift through the trace-dual basis in incomplete-NTT
+/// form, so that `Tr(j_batched[i] x) / DEGREE = <s[i DEGREE..], cf(x)>`. The lift is the
+/// conjugation for `X^N + 1`, and [`trace_dual_coefficients`] before it for the trinomial family.
+///
+/// [`trace_dual_coefficients`]: crate::common::ring_arithmetic::trace_dual_coefficients
+fn compute_j_batched_exact(
+    projection_matrix: &ProjectionMatrix,
+    c_1_values: &[u64],
+) -> Vec<RingElement> {
+    let inner_width_ring =
+        projection_matrix.projection_ratio * (projection_matrix.projection_height / DEGREE);
+    let sums = projection_matrix.signed_column_sums_mod(c_1_values, MOD_Q);
+    sums.chunks_exact(DEGREE)
+        .take(inner_width_ring)
+        .map(|sums| {
+            let mut el = RingElement::zero(Representation::Coefficients);
+            el.v.copy_from_slice(sums);
+            #[cfg(rokoko_family = "trinomial")]
+            crate::common::ring_arithmetic::trace_dual_coefficients(&mut el.v);
+            el.to_representation(Representation::IncompleteNTT);
+            el.conjugate_in_place();
+            el
+        })
+        .collect()
+}
+
 pub fn compute_j_batched_collectively(
     projection_matrix: &ProjectionMatrix,
     c_1_values: &[Vec<u64>; NOF_BATCHES],
 ) -> [Vec<RingElement>; NOF_BATCHES] {
+    if !LAZY_REDUCTION {
+        return std::array::from_fn(|b| compute_j_batched_exact(projection_matrix, &c_1_values[b]));
+    }
     let inner_width_ring =
         projection_matrix.projection_ratio * (projection_matrix.projection_height / DEGREE);
     let mut j_batched: [Vec<RingElement>; NOF_BATCHES] = std::array::from_fn(|_| {
@@ -336,8 +369,21 @@ pub fn compute_j_batched_collectively(
     j_batched
 }
 
+// `reduce_conjugate_to_incomplete_ntt` and the lazy `compute_j_batched*` kernels assume `X^N + 1`
+// (negacyclic reversal, `SLOT_DEGREE.ilog2()` de-interleaving); the trinomial family is past
+// `LAZY_REDUCTION` and takes `compute_j_batched_exact`.
+const _: () = assert!(!LAZY_REDUCTION || matches!(RING_FAMILY, RingFamily::PowerOfTwo));
+
 /// The conjugate of `el mod q` in incomplete-NTT form, for `el` biased by `HALF_WAY_MOD_Q`.
+///
+/// Lazy kernels only: the AVX-512 path reverses `X^N + 1` coefficients and de-interleaves them by
+/// `SLOT_DEGREE.ilog2()` steps, which is wrong for the degree-3 slots of the trinomial family, whose
+/// modulus takes the exact path.
 fn reduce_conjugate_to_incomplete_ntt(el: &mut RingElement) {
+    assert!(
+        LAZY_REDUCTION && RING_FAMILY == RingFamily::PowerOfTwo,
+        "the lazy fine-projection kernels assume q < 2^50 and X^N + 1"
+    );
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
     if el.representation == Representation::Coefficients {
         unsafe {
@@ -457,6 +503,15 @@ pub fn project_coefficients(
     witness: &VerticallyAlignedMatrix<RingElement>,
     projection_matrix: &ProjectionMatrix,
 ) -> VerticallyAlignedMatrix<RingElement> {
+    project_coefficients_with::<{ !LAZY_REDUCTION }>(witness, projection_matrix)
+}
+
+/// [`project_coefficients`], with `EXACT` summing each row in `i128` instead of the biased
+/// accumulators (any `q < 2^64`): an exact reference path.
+fn project_coefficients_with<const EXACT: bool>(
+    witness: &VerticallyAlignedMatrix<RingElement>,
+    projection_matrix: &ProjectionMatrix,
+) -> VerticallyAlignedMatrix<RingElement> {
     let mut witness_coeff = VerticallyAlignedMatrix {
         data: vec![
             RingElement::zero(Representation::IncompleteNTT);
@@ -527,6 +582,16 @@ pub fn project_coefficients(
                     [current_projection_coeff_index];
                 // Compute the inner product: projection_subimage[inner_row] = J[inner_row, :] · subwitness
                 // J has (projection_ratio * PROJECTION_HEIGHT) columns
+
+                if EXACT {
+                    // Replaces the bias: the sum is exact and already reduced.
+                    *target = projection_matrix.signed_row_sum_mod(
+                        inner_row,
+                        |i| subwitness[i / DEGREE].v[i % DEGREE],
+                        MOD_Q,
+                    );
+                    continue;
+                }
 
                 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
                 {
@@ -726,7 +791,10 @@ pub fn project_coefficients(
             .chunks_mut(LANES * out_len)
             .zip(inputs.chunks(LANES * in_len))
         {
-            if !project_chunks_grouped(inputs, in_len, &offsets, projection_matrix, outputs) {
+            // The grouped kernel adds its sums onto the bias, which the exact path does not set.
+            if EXACT
+                || !project_chunks_grouped(inputs, in_len, &offsets, projection_matrix, outputs)
+            {
                 masked(inputs, outputs);
             }
         }
@@ -1024,7 +1092,7 @@ pub fn verifier_sample_projection_challenges_collectively(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::sumchecks::helpers::tensor_product_u64;
+    use crate::{hexl::bindings::sub_mod, protocol::sumchecks::helpers::tensor_product_u64};
 
     #[test]
     fn test_batch_projection() {
@@ -1107,13 +1175,11 @@ mod tests {
             false,
         );
 
-        // Check each column separately
+        // Check each column separately: `Tr/phi` of the batched image, its constant term for
+        // `X^N + 1`.
         for col in 0..witness.width {
-            let mut col_result = result[col].clone();
-            col_result.to_representation(Representation::Coefficients);
-
             debug_assert_eq!(
-                col_result.v[0], expected_cts[col],
+                result[col].trace_over_degree(), expected_cts[col],
                 "batch_projection column {} should produce the same result as computing project_coefficients followed by batching",
                 col
             );
@@ -1184,6 +1250,194 @@ mod tests {
         }
     }
 
+    /// `J[row, col] value` added to `acc`, one entry of `J` at a time.
+    fn add_signed(acc: u64, entry: (bool, bool), value: u64) -> u64 {
+        match entry {
+            (true, true) => unsafe { add_mod(acc, value, MOD_Q) },
+            (false, true) => unsafe { sub_mod(acc, value, MOD_Q) },
+            _ => acc,
+        }
+    }
+
+    /// The exact paths against the definition, entry by entry of `J` with modular additions, for
+    /// projection heights that are multiples of the degree: the row sums of
+    /// `project_coefficients`, and the rows of `compute_j_batched_exact` read back through the
+    /// trace, `Tr(j_batched[i] X^d) / DEGREE = Σ_k c_1[k] J[k, i DEGREE + d]`.
+    #[test]
+    fn exact_projection_paths_match_the_definition() {
+        crate::common::init_common();
+        let mut hash_wrapper = HashWrapper::new();
+        for (ratio, out_len) in [(1, 1), (2, 1), (4, 2)] {
+            let height = out_len * DEGREE;
+            let in_len = ratio * out_len;
+            let mut projection_matrix = ProjectionMatrix::new(ratio, height);
+            projection_matrix.sample(&mut hash_wrapper);
+
+            let (chunks, width) = (2, 2);
+            let mut data: Vec<RingElement> = (0..chunks * in_len * width)
+                .map(|_| RingElement::random(Representation::IncompleteNTT))
+                .collect();
+            data[0] = RingElement::all(MOD_Q - 1, Representation::Coefficients);
+            data[0].to_representation(Representation::IncompleteNTT);
+            let witness = VerticallyAlignedMatrix {
+                data,
+                width,
+                height: chunks * in_len,
+                used_cols: width,
+            };
+            let image = project_coefficients_with::<true>(&witness, &projection_matrix);
+            for col in 0..width {
+                for chunk in 0..chunks {
+                    let coefficients: Vec<u64> = witness
+                        .col_slice(col, in_len * chunk, in_len * (chunk + 1))
+                        .iter()
+                        .flat_map(|x| {
+                            let mut x = x.clone();
+                            x.to_representation(Representation::Coefficients);
+                            x.v
+                        })
+                        .collect();
+                    let projected: Vec<u64> = image
+                        .col_slice(col, out_len * chunk, out_len * (chunk + 1))
+                        .iter()
+                        .flat_map(|x| x.v)
+                        .collect();
+                    for row in 0..height {
+                        let expected = (0..ratio * height).fold(0, |acc, i| {
+                            add_signed(acc, projection_matrix[(row, i)], coefficients[i])
+                        });
+                        assert_eq!(
+                            projected[row], expected,
+                            "ratio {ratio}, height {height}, column {col}, chunk {chunk}, row {row}"
+                        );
+                    }
+                }
+            }
+
+            for top in [false, true] {
+                let c_1_values: Vec<u64> = (0..height)
+                    .map(|_| match top {
+                        false => hash_wrapper.sample_u64_mod_q(),
+                        true => MOD_Q - 1,
+                    })
+                    .collect();
+                let j_batched = compute_j_batched_exact(&projection_matrix, &c_1_values);
+                assert_eq!(j_batched.len(), in_len);
+                for (i, row) in j_batched.iter().enumerate() {
+                    for d in 0..DEGREE {
+                        let mut monomial = RingElement::zero(Representation::Coefficients);
+                        monomial.v[d] = 1;
+                        monomial.to_representation(Representation::IncompleteNTT);
+                        let expected = (0..height).fold(0, |acc, k| {
+                            add_signed(acc, projection_matrix[(k, i * DEGREE + d)], c_1_values[k])
+                        });
+                        assert_eq!(
+                            (row * &monomial).trace_over_degree(),
+                            expected,
+                            "ratio {ratio}, height {height}, top {top}, element {i}, coefficient {d}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the verifier's fine-projection checks rely on, with a projection height equal to the
+    /// degree so that the image is one ring element: `Tr(<j_batched, W>) / DEGREE` is
+    /// `<c_1, J cf(W)>`, and so is `Tr(e V) / DEGREE` for the image `V` and the lift `e` of `c_1`.
+    #[test]
+    fn the_trace_of_the_batched_projection_is_the_batched_image() {
+        crate::common::init_common();
+        let mut hash_wrapper = HashWrapper::new();
+        let ratio = 4;
+        let mut projection_matrix = ProjectionMatrix::new(ratio, DEGREE);
+        projection_matrix.sample(&mut hash_wrapper);
+        let witness = VerticallyAlignedMatrix {
+            data: (0..ratio)
+                .map(|_| RingElement::random(Representation::IncompleteNTT))
+                .collect(),
+            width: 1,
+            height: ratio,
+            used_cols: 1,
+        };
+        let image = project_coefficients(&witness, &projection_matrix);
+        assert_eq!(image.data.len(), 1);
+        let c_1_values: Vec<u64> = (0..DEGREE)
+            .map(|_| hash_wrapper.sample_u64_mod_q())
+            .collect();
+        let expected = (0..DEGREE).fold(0, |acc, l| unsafe {
+            let term = multiply_mod(c_1_values[l], image.data[0].v[l], MOD_Q);
+            add_mod(acc, term, MOD_Q)
+        });
+
+        let j_batched = compute_j_batched(&projection_matrix, &c_1_values);
+        assert_eq!(j_batched.len(), ratio);
+        let mut batched = RingElement::zero(Representation::IncompleteNTT);
+        for (row, w) in j_batched.iter().zip(witness.data.iter()) {
+            batched += &(row * w);
+        }
+        assert_eq!(batched.trace_over_degree(), expected);
+
+        let mut e = RingElement::zero(Representation::Coefficients);
+        e.v.copy_from_slice(&c_1_values);
+        #[cfg(rokoko_family = "trinomial")]
+        crate::common::ring_arithmetic::trace_dual_coefficients(&mut e.v);
+        e.to_representation(Representation::IncompleteNTT);
+        e.conjugate_in_place();
+        let mut image = image.data[0].clone();
+        image.to_representation(Representation::IncompleteNTT);
+        assert_eq!((&image * &e).trace_over_degree(), expected);
+    }
+
+    /// The exact paths taken past `LAZY_REDUCTION` reproduce the biased kernels. Not for the
+    /// trinomial family, which has no biased kernels: there
+    /// `exact_projection_paths_match_the_definition` pins the exact paths.
+    #[cfg(not(rokoko_family = "trinomial"))]
+    #[test]
+    fn exact_projection_paths_match_the_lazy_kernels() {
+        crate::common::init_common();
+        let mut hash_wrapper = HashWrapper::new();
+        for (ratio, height, witness_height) in [(2, 256, 8), (4, 128, 8), (1, 256, 4)] {
+            let mut projection_matrix = ProjectionMatrix::new(ratio, height);
+            projection_matrix.sample(&mut hash_wrapper);
+            let mut data =
+                vec![RingElement::random(Representation::IncompleteNTT); 2 * witness_height];
+            data[0] = RingElement::all(MOD_Q - 1, Representation::Coefficients);
+            data[0].to_representation(Representation::IncompleteNTT);
+            let witness = VerticallyAlignedMatrix {
+                data,
+                width: 2,
+                height: witness_height,
+                used_cols: 2,
+            };
+            assert_eq!(
+                project_coefficients_with::<true>(&witness, &projection_matrix).data,
+                project_coefficients_with::<false>(&witness, &projection_matrix).data,
+                "ratio {ratio}, height {height}"
+            );
+        }
+        for (ratio, height) in [(2, 256), (32, 256), (8, 144)] {
+            let mut projection_matrix = ProjectionMatrix::new(ratio, height);
+            projection_matrix.sample(&mut hash_wrapper);
+            for top in [false, true] {
+                let c_1_values: Vec<u64> = (0..height)
+                    .map(|_| match top {
+                        false => hash_wrapper.sample_u64_mod_q(),
+                        true => MOD_Q - 1,
+                    })
+                    .collect();
+                assert_eq!(
+                    compute_j_batched_exact(&projection_matrix, &c_1_values),
+                    compute_j_batched(&projection_matrix, &c_1_values),
+                    "ratio {ratio}, height {height}, top {top}"
+                );
+            }
+        }
+    }
+
+    // The next two tests compare two lazy kernels. The trinomial family is past `LAZY_REDUCTION`,
+    // where both sides are `compute_j_batched_exact`.
+    #[cfg(not(rokoko_family = "trinomial"))]
     #[test]
     fn j_batched_collectively_matches_the_single_batch_kernel() {
         crate::common::init_common();
@@ -1210,6 +1464,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(rokoko_family = "trinomial"))]
     #[test]
     fn j_batched_collectively_matches_on_heights_off_the_ring_degree() {
         crate::common::init_common();
@@ -1233,6 +1488,9 @@ mod tests {
         }
     }
 
+    // A lazy-only kernel, which the trinomial family never calls: its inputs are biased by
+    // `HALF_WAY_MOD_Q`, zero past `LAZY_REDUCTION`.
+    #[cfg(not(rokoko_family = "trinomial"))]
     #[test]
     fn reduce_conjugate_matches_ntt_then_conjugate() {
         use crate::common::arithmetic::HALF_WAY_MOD_Q;
@@ -1358,13 +1616,15 @@ mod tests {
             for (i, &val) in e_1_values.iter().enumerate() {
                 e.v[i as usize] = val;
             }
+            #[cfg(rokoko_family = "trinomial")]
+            crate::common::ring_arithmetic::trace_dual_coefficients(&mut e.v);
             e.from_coefficients_to_strided_coefficients();
             e.from_strided_coefficients_to_incomplete_ntt_representation();
             e.conjugate_in_place();
             e
         };
 
-        let mut lhs = {
+        let lhs = {
             let mut acc = RingElement::zero(Representation::IncompleteNTT);
             for col in 0..batched_projected_witness.data.len() {
                 let mut temp = RingElement::zero(Representation::IncompleteNTT);
@@ -1377,7 +1637,7 @@ mod tests {
             acc
         };
 
-        let mut rhs = {
+        let rhs = {
             let mut acc = RingElement::zero(Representation::IncompleteNTT);
             for i in 0..image_ct.data.len() {
                 let mut temp = RingElement::zero(Representation::IncompleteNTT);
@@ -1387,10 +1647,10 @@ mod tests {
             acc *= &e;
             acc
         };
-        lhs.to_representation(Representation::Coefficients);
-        rhs.to_representation(Representation::Coefficients);
+        // `Tr/phi`, the constant term for `X^N + 1`.
         debug_assert_eq!(
-            lhs.v[0], rhs.v[0],
+            lhs.trace_over_degree(),
+            rhs.trace_over_degree(),
             "Constant terms of LHS and RHS should match"
         );
     }

@@ -12,7 +12,15 @@ pub mod params;
 pub mod parties;
 pub mod project_coarse;
 pub mod project_fine;
+// SNARK mode is out of scope for the trinomial (Goldilocks) family, which has the PCS chains
+// only: its claim language reads the constant term of a product with a conjugate as an inner
+// product, which holds for `X^N + 1`. Nothing outside SNARK mode uses this module.
+#[cfg(not(rokoko_family = "trinomial"))]
 pub mod snark;
+#[cfg(all(feature = "snark", rokoko_family = "trinomial"))]
+compile_error!(
+    "SNARK mode (`--features snark`) is out of scope for the trinomial (Goldilocks) family"
+);
 pub mod sumcheck;
 pub mod sumcheck_utils;
 pub mod sumchecks;
