@@ -93,12 +93,22 @@ impl Ntt {
     pub const MAX_FWD_IFMA_MODULUS: u64 = 1u64 << (Self::IFMA_SHIFT_BITS - 2);
     pub const MAX_INV_IFMA_MODULUS: u64 = 1u64 << (Self::IFMA_SHIFT_BITS - 2);
 
+    /// Panics on a modulus from `2^62` on, which the lazy `[0, 4q)` butterflies cannot hold.
+    pub(crate) fn assert_modulus_fits(modulus: u64) {
+        assert!(
+            !crate::number_theory::is_wide(modulus),
+            "modulus {modulus} is at least 2^62: the lazy [0, 4q) butterflies would overflow"
+        );
+    }
+
     pub fn new(degree: u64, modulus: u64) -> Self {
+        Self::assert_modulus_fits(modulus);
         let root_of_unity = crate::number_theory::minimal_primitive_root(2 * degree, modulus);
         Self::with_root(degree, modulus, root_of_unity)
     }
 
     pub fn with_root(degree: u64, modulus: u64, root_of_unity: u64) -> Self {
+        Self::assert_modulus_fits(modulus);
         debug_assert!(Self::check_arguments(degree, modulus));
         debug_assert!(crate::number_theory::is_primitive_root(
             root_of_unity,
@@ -1037,7 +1047,12 @@ fn inverse_transform_from_bit_reverse_radix2(
     let x_base = 0usize;
     let y_base = n_div_2 as usize;
     for j in 0..n_div_2 as usize {
-        let tx = add_uint_mod(result[x_base + j], result[y_base + j], twice_modulus);
+        let tx = reduce_mod::<2>(
+            result[x_base + j] + result[y_base + j],
+            twice_modulus,
+            None,
+            None,
+        );
         let ty = result[x_base + j] + twice_modulus - result[y_base + j];
         result[x_base + j] = multiply_mod_lazy::<64>(tx, inv_n, inv_n_precon, modulus);
         result[y_base + j] = multiply_mod_lazy::<64>(ty, inv_n_w, inv_n_w_precon, modulus);
@@ -2187,6 +2202,9 @@ mod tests {
             1125899906826241,
             998244353,
             1152921504606830593,
+            // In [2^61, 2^62), where `2q` is past 2^62: `2^61 + 10241` and `2^62 - 8703`.
+            2305843009213704193,
+            4611686018427379201,
         ];
         for modulus in moduli {
             for n in [16u64, 32, 64, 128, 1024, 2048, 4096] {

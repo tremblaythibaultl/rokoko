@@ -1,6 +1,7 @@
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::sync::{LazyLock, Mutex};
 
+use crate::goldilocks;
 use crate::util::{
     divide_u128_u64_lo, is_power_of_two, log2, maximum_value, multiply_u64_full, multiply_u64_hi,
 };
@@ -40,7 +41,40 @@ impl MultiplyFactor {
     }
 }
 
+/// Moduli from `2^62` on leave no room for HEXL's lazy `[0, 2q)` and `[0, 4q)` ranges, its
+/// Barrett shifts or its sign-bit tricks; they take exact paths (Goldilocks its own, the rest
+/// `u128` remainders) instead. The scalar helpers below branch on this once: the narrow side is
+/// HEXL's code and the wide side is out of line. The call to the wide side would stop rustc from
+/// inlining the small ones across crates as it does for leaf functions, hence their `#[inline]`.
+#[inline(always)]
+pub const fn is_wide(modulus: u64) -> bool {
+    modulus >= 1 << 62
+}
+
+/// `(x mod q, y mod q)` for a wide `q`, where Goldilocks needs a single comparison per operand.
+#[inline(always)]
+fn canonical_wide(x: u64, y: u64, modulus: u64) -> (u64, u64) {
+    if modulus == goldilocks::P {
+        (goldilocks::reduce64(x), goldilocks::reduce64(y))
+    } else {
+        (x % modulus, y % modulus)
+    }
+}
+
+/// `input mod modulus` for a wide `modulus`.
+#[inline(always)]
+fn reduce_128_wide(input: u128, modulus: u64) -> u64 {
+    if modulus == goldilocks::P {
+        goldilocks::reduce128(input)
+    } else {
+        (input % modulus as u128) as u64
+    }
+}
+
 pub fn inverse_mod(input: u64, modulus: u64) -> u64 {
+    if is_wide(modulus) {
+        return inverse_mod_wide(input, modulus);
+    }
     let mut a = input % modulus;
     if a == 0 {
         panic!("input does not have inverse");
@@ -73,8 +107,51 @@ pub fn inverse_mod(input: u64, modulus: u64) -> u64 {
     x as u64
 }
 
+/// [`inverse_mod`] for a wide `modulus`: Fermat for Goldilocks, the extended Euclidean algorithm
+/// otherwise. The Bezout coefficients stay below `modulus` in magnitude and `quotient * y` below
+/// `2 modulus`, so they need `i128`.
+#[cold]
+#[inline(never)]
+fn inverse_mod_wide(input: u64, modulus: u64) -> u64 {
+    if modulus == goldilocks::P {
+        return goldilocks::inv(input);
+    }
+    let mut a = input % modulus;
+    if a == 0 {
+        panic!("input does not have inverse");
+    }
+
+    let m0 = modulus as i128;
+    let mut modulus = modulus;
+    let mut y: i128 = 0;
+    let mut x: i128 = 1;
+
+    while a > 1 {
+        if modulus == 0 {
+            panic!("input does not have inverse");
+        }
+        let q = (a / modulus) as i128;
+        let t = modulus;
+        modulus = a % modulus;
+        a = t;
+
+        let t = y;
+        y = x - q * y;
+        x = t;
+    }
+
+    if x < 0 {
+        x += m0;
+    }
+
+    x as u64
+}
+
 #[inline(always)]
 pub fn barrett_reduce_128(input_hi: u64, input_lo: u64, modulus: u64) -> u64 {
+    if is_wide(modulus) {
+        return barrett_reduce_128_wide(input_hi, input_lo, modulus);
+    }
     debug_assert!(modulus >= 4 && modulus < (1u64 << 62));
 
     let ceil_log_mod = log2(modulus) + 1;
@@ -88,7 +165,17 @@ pub fn barrett_reduce_128(input_hi: u64, input_lo: u64, modulus: u64) -> u64 {
     if z >= modulus { z - modulus } else { z }
 }
 
+/// [`barrett_reduce_128`] for a wide `modulus`.
+#[cold]
+#[inline(never)]
+fn barrett_reduce_128_wide(input_hi: u64, input_lo: u64, modulus: u64) -> u64 {
+    reduce_128_wide((input_hi as u128) << 64 | input_lo as u128, modulus)
+}
+
 pub fn multiply_mod(x: u64, y: u64, modulus: u64) -> u64 {
+    if is_wide(modulus) {
+        return multiply_mod_wide(x, y, modulus);
+    }
     debug_assert!(modulus >= 4 && modulus < (1u64 << 62));
     debug_assert!(x < modulus, "x must be < modulus");
     debug_assert!(y < modulus, "y must be < modulus");
@@ -96,7 +183,19 @@ pub fn multiply_mod(x: u64, y: u64, modulus: u64) -> u64 {
     barrett_reduce_128(prod_hi, prod_lo, modulus)
 }
 
+/// [`multiply_mod`] for a wide `modulus`.
+#[cold]
+#[inline(never)]
+fn multiply_mod_wide(x: u64, y: u64, modulus: u64) -> u64 {
+    debug_assert!(x < modulus, "x must be < modulus");
+    debug_assert!(y < modulus, "y must be < modulus");
+    reduce_128_wide(x as u128 * y as u128, modulus)
+}
+
+/// Shoup's product: `x y - q modulus` lands in `[0, 2 modulus)`, which needs `modulus < 2^63`;
+/// wide moduli are routed elsewhere.
 pub fn multiply_mod_precon(x: u64, y: u64, y_precon: u64, modulus: u64) -> u64 {
+    debug_assert!(!is_wide(modulus));
     let mut q = multiply_u64_hi::<64>(x, y_precon);
     q = x.wrapping_mul(y).wrapping_sub(q.wrapping_mul(modulus));
     if q >= modulus {
@@ -106,7 +205,11 @@ pub fn multiply_mod_precon(x: u64, y: u64, y_precon: u64, modulus: u64) -> u64 {
     }
 }
 
+#[inline]
 pub fn add_uint_mod(x: u64, y: u64, modulus: u64) -> u64 {
+    if is_wide(modulus) {
+        return add_uint_mod_wide(x, y, modulus);
+    }
     debug_assert!(x < modulus, "x must be < modulus");
     debug_assert!(y < modulus, "y must be < modulus");
     let sum = x + y;
@@ -117,12 +220,45 @@ pub fn add_uint_mod(x: u64, y: u64, modulus: u64) -> u64 {
     }
 }
 
+/// [`add_uint_mod`] for a wide `modulus`, where the sum can carry out of the `u64` and is then
+/// at least `modulus` too. A non-canonical operand would give a wrong sum rather than a lazily
+/// reduced one, and only a debug build would notice, so the operands are reduced first.
+#[cold]
+#[inline(never)]
+fn add_uint_mod_wide(x: u64, y: u64, modulus: u64) -> u64 {
+    let (x, y) = canonical_wide(x, y, modulus);
+    let (sum, carry) = x.overflowing_add(y);
+    if carry || sum >= modulus {
+        sum.wrapping_sub(modulus)
+    } else {
+        sum
+    }
+}
+
+#[inline]
 pub fn sub_uint_mod(x: u64, y: u64, modulus: u64) -> u64 {
+    if is_wide(modulus) {
+        return sub_uint_mod_wide(x, y, modulus);
+    }
     debug_assert!(x < modulus, "x must be < modulus");
     debug_assert!(y < modulus, "y must be < modulus");
     let diff = x + modulus - y;
     if diff >= modulus {
         diff - modulus
+    } else {
+        diff
+    }
+}
+
+/// [`sub_uint_mod`] for a wide `modulus`, without forming `x + modulus`; the operands are
+/// reduced first, as in [`add_uint_mod_wide`].
+#[cold]
+#[inline(never)]
+fn sub_uint_mod_wide(x: u64, y: u64, modulus: u64) -> u64 {
+    let (x, y) = canonical_wide(x, y, modulus);
+    let (diff, borrow) = x.overflowing_sub(y);
+    if borrow {
+        diff.wrapping_add(modulus)
     } else {
         diff
     }
