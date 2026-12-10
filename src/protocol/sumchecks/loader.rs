@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        arithmetic::{field_to_ring_element_into, precompute_structured_values_fast},
-        config::{DEGREE, NOF_BATCHES},
+        arithmetic::field_to_ring_element_into,
+        config::NOF_BATCHES,
         projection_matrix::ProjectionMatrix,
         ring_arithmetic::{Representation, RingElement},
         structured_row::{PreprocessedRow, StructuredRow},
@@ -15,6 +15,11 @@ use crate::{
         },
     },
 };
+
+#[cfg(not(rokoko_family = "trinomial"))]
+use crate::common::{arithmetic::precompute_structured_values_fast, config::DEGREE};
+#[cfg(rokoko_family = "trinomial")]
+use crate::protocol::project_fine::{fine_image_rows, image_element_weights};
 
 use super::context::SumcheckContext;
 
@@ -175,6 +180,10 @@ pub fn load_sumcheck_data(
 
                 // consistency
 
+                // For `X^N + 1` the image is one row and `c_1` splits along the ring elements of
+                // a block's image into `e_0 \otimes e_1`: `e_0` over the elements, `e_1` over
+                // the coefficients of one.
+                #[cfg(not(rokoko_family = "trinomial"))]
                 let (e_0_values, e_1_values) = {
                     let mut e_0_layers = Vec::new();
                     let mut e_1_layers = Vec::new();
@@ -202,27 +211,48 @@ pub fn load_sumcheck_data(
                     // first over u64
                     let values_0 =
                         tensor_product_u64(&challenges.c_2_values, &challenges.c_0_values);
+                    #[cfg(not(rokoko_family = "trinomial"))]
                     let values_1 = tensor_product_u64(&values_0, &e_0_values);
+                    // For the trinomial family a row of the image holds one ring element per
+                    // block, so the row is flattened by c_2 \otimes c_0 alone.
+                    #[cfg(rokoko_family = "trinomial")]
+                    let values_1 = values_0;
                     let vals_over_ring = values_1
                         .iter()
                         .map(|&x| RingElement::constant(x, Representation::IncompleteNTT))
                         .collect::<Vec<RingElement>>();
                     vals_over_ring
                 };
-                let e = {
+                // `Tr(e x) / DEGREE = <e_1, cf(x)>`: the conjugation is the trace-dual lift of
+                // `e_1` for `X^N + 1`.
+                #[cfg(not(rokoko_family = "trinomial"))]
+                let e_rows = vec![{
                     let mut e = RingElement::zero(Representation::Coefficients);
                     for (i, &val) in e_1_values.iter().enumerate() {
                         e.v[i as usize] = val;
                     }
-                    // `Tr(e x) / DEGREE = <e_1, cf(x)>`: the trace-dual lift of `e_1`, which is
-                    // the conjugation alone for `X^N + 1`.
-                    #[cfg(rokoko_family = "trinomial")]
-                    crate::common::ring_arithmetic::trace_dual_coefficients(&mut e.v);
                     e.from_coefficients_to_strided_coefficients();
                     e.from_strided_coefficients_to_incomplete_ntt_representation();
                     e.conjugate_in_place();
                     e
-                };
+                }];
+                // For the trinomial family the image is one row per ring element of a block's
+                // image, and row `t` has its own `e_t`: the weights `c_1` puts on the
+                // coefficients of element `t`, the positions `t DEGREE..` of the image with zero
+                // on its padding, lifted so that `Tr(e_t x) / DEGREE = <weights, cf(x)>`.
+                #[cfg(rokoko_family = "trinomial")]
+                let e_rows: Vec<RingElement> =
+                    (0..fine_image_rows(projection_matrix.projection_height))
+                        .map(|t| {
+                            let mut e = RingElement::zero(Representation::Coefficients);
+                            e.v = image_element_weights(&challenges.c_1_values, t);
+                            crate::common::ring_arithmetic::trace_dual_coefficients(&mut e.v);
+                            e.from_coefficients_to_strided_coefficients();
+                            e.from_strided_coefficients_to_incomplete_ntt_representation();
+                            e.conjugate_in_place();
+                            e
+                        })
+                        .collect();
 
                 fine_proj_ctx
                     .lhs_consistency_flatter_sumcheck
@@ -232,10 +262,17 @@ pub fn load_sumcheck_data(
                     .rhs_consistency_flatter_sumcheck
                     .borrow_mut()
                     .load_from(&rhs_multipier_ring);
-                fine_proj_ctx
-                    .rhs_scalar_consistency_sumcheck
-                    .borrow_mut()
-                    .load_from(&vec![e]);
+                assert_eq!(
+                    e_rows.len(),
+                    fine_proj_ctx.rhs_scalar_consistency_sumchecks.len()
+                );
+                for (scalar, e) in fine_proj_ctx
+                    .rhs_scalar_consistency_sumchecks
+                    .iter()
+                    .zip(e_rows)
+                {
+                    scalar.borrow_mut().load_from(&vec![e]);
+                }
             }
             // RHS: fold_challenge (same for all batches, already loaded in folding_challenges_sumcheck)
             fine_proj_contexts

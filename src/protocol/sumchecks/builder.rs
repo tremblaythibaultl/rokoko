@@ -1,7 +1,8 @@
 use crate::common::arithmetic::ONE;
-use crate::common::config::DEGREE;
+use crate::common::config::{RingFamily, DEGREE, RING_FAMILY};
 use crate::protocol::config::{Projection, SumcheckConfig};
 use crate::protocol::intermediate_sumchecks::builder::init_intermediate_sumcheck;
+use crate::protocol::project_fine::{fine_block_len, fine_image_rows};
 use crate::protocol::sumcheck_utils::sum::SumSumcheck;
 use crate::protocol::sumchecks::context::{FineProjSumcheckContextWrapper, NextSumcheckContext};
 use crate::{
@@ -431,18 +432,28 @@ pub fn init_sumcheck(crs: &crs::CRS, config: &SumcheckConfig) -> SumcheckContext
     // j_batched is already a Vec<RingElement>
     let fine_proj_sumchecks = match &config.projection_recursion {
         Projection::Fine(projection_recursion) => {
-            let projection_constant_terms_embedded = leaves.recomposition(
-                projection_recursion.recursion_constant_term.placement(),
-                projection_recursion
-                    .recursion_constant_term
-                    .decomposition_chunks,
-                projection_recursion
-                    .recursion_constant_term
-                    .decomposition_base_log,
-                total_vars,
-                1,
-                0,
+            // The image, one recomposition per row it is committed in: a single row for
+            // `X^N + 1`, one per ring element of a block's image for the trinomial family.
+            let image_recursion = &projection_recursion.recursion_constant_term;
+            assert_eq!(
+                image_recursion.placements.len(),
+                fine_image_rows(config.projection_height),
+                "the fine projection image is committed in fine_image_rows rows"
             );
+            let projection_constant_terms_embedded: Vec<Recomposition> = image_recursion
+                .placements
+                .iter()
+                .map(|placement| {
+                    leaves.recomposition(
+                        placement,
+                        image_recursion.decomposition_chunks,
+                        image_recursion.decomposition_base_log,
+                        total_vars,
+                        1,
+                        0,
+                    )
+                })
+                .collect();
 
             // RHS: fold_challenge (same for all batches)
             let rhs_fold_challenge_sumcheck = ElephantCell::new(
@@ -483,7 +494,10 @@ pub fn init_sumcheck(crs: &crs::CRS, config: &SumcheckConfig) -> SumcheckContext
             let contexts: [FineProjSumcheckContext; NOF_BATCHES] = std::array::from_fn(|i| {
                 // Split coefficients into block indices (elder vars) and within-block (LS vars)
                 let height = config.projection_height;
-                let inner_width = config.projection_ratio * height / DEGREE;
+                let inner_width = match RING_FAMILY {
+                    RingFamily::PowerOfTwo => config.projection_ratio * height / DEGREE,
+                    RingFamily::Trinomial => fine_block_len(config.projection_ratio, height),
+                };
                 let blocks = config.witness_height / inner_width;
 
                 // Elder variables: c_0 coefficients (block indices)
@@ -535,9 +549,15 @@ pub fn init_sumcheck(crs: &crs::CRS, config: &SumcheckConfig) -> SumcheckContext
                     )) as Data),
                 ));
 
-                // c_2 \otimes c_0 \otimes e_0
-                let rhs_flatter_len =
-                    config.witness_width * blocks * config.projection_height / DEGREE;
+                // One row of the image: c_2 \otimes c_0 \otimes e_0 over the single row of
+                // `X^N + 1`, and c_2 \otimes c_0 over each row of the trinomial family, where a
+                // row holds one ring element per block.
+                let rhs_flatter_len = match RING_FAMILY {
+                    RingFamily::PowerOfTwo => {
+                        config.witness_width * blocks * config.projection_height / DEGREE
+                    }
+                    RingFamily::Trinomial => config.witness_width * blocks,
+                };
 
                 let rhs_consistency_flatter_sumcheck = ElephantCell::new(
                     LinearSumcheck::<RingElement>::new_with_prefixed_sufixed_data(
@@ -547,19 +567,36 @@ pub fn init_sumcheck(crs: &crs::CRS, config: &SumcheckConfig) -> SumcheckContext
                     ),
                 );
 
-                let rhs_scalar_consistency_sumcheck = ElephantCell::new(
-                    LinearSumcheck::<RingElement>::new_with_prefixed_sufixed_data(1, total_vars, 0),
-                );
+                // The lifted weights of `c_1` on the coefficients of a ring element, one scalar
+                // per row: e, and e_t for the trinomial family.
+                let rhs_scalar_consistency_sumchecks: Vec<
+                    ElephantCell<LinearSumcheck<RingElement>>,
+                > = projection_constant_terms_embedded
+                    .iter()
+                    .map(|_| {
+                        ElephantCell::new(
+                            LinearSumcheck::<RingElement>::new_with_prefixed_sufixed_data(
+                                1, total_vars, 0,
+                            ),
+                        )
+                    })
+                    .collect();
 
-                let rhs = ElephantCell::new(ProductSumcheck::new(
-                    rhs_scalar_consistency_sumcheck.clone(),
-                    projection_constant_terms_embedded.times(ElephantCell::new(
-                        ProductSumcheck::new(
-                            rhs_consistency_flatter_sumcheck.clone(),
-                            witness.clone(),
-                        ),
-                    ) as Data),
-                ));
+                let rhs = sum_of(
+                    projection_constant_terms_embedded
+                        .iter()
+                        .zip(&rhs_scalar_consistency_sumchecks)
+                        .map(|(image_row, scalar)| {
+                            ElephantCell::new(ProductSumcheck::new(
+                                scalar.clone(),
+                                image_row.times(ElephantCell::new(ProductSumcheck::new(
+                                    rhs_consistency_flatter_sumcheck.clone(),
+                                    witness.clone(),
+                                )) as Data),
+                            )) as Data
+                        })
+                        .collect(),
+                );
 
                 let output_consistency = ElephantCell::new(DiffSumcheck::new(lhs, rhs));
 
@@ -568,7 +605,7 @@ pub fn init_sumcheck(crs: &crs::CRS, config: &SumcheckConfig) -> SumcheckContext
                     lhs_flatter_1_times_matrix_sumcheck,
                     output,
                     lhs_consistency_flatter_sumcheck,
-                    rhs_scalar_consistency_sumcheck,
+                    rhs_scalar_consistency_sumchecks,
                     rhs_consistency_flatter_sumcheck,
                     output_2: output_consistency,
                 }
@@ -647,19 +684,28 @@ pub fn init_sumcheck(crs: &crs::CRS, config: &SumcheckConfig) -> SumcheckContext
     // planes. The recomposed image is SUM_j 2^{base_log . j} d_j, so Cauchy-Schwarz turns this
     // claim into a bound on the image itself, up to sqrt(chunks).
     let output_3 = config.projection_norm_scope().map(|recursion| {
-        let squared_projection = leaves.recomposition(
-            recursion.placement(),
-            recursion.decomposition_chunks,
-            2 * recursion.decomposition_base_log,
-            total_vars,
-            1,
-            0,
+        // Summed over the rows the image is committed in: one, but for the fine projection of
+        // the trinomial family.
+        let squared_projection = sum_of(
+            recursion
+                .placements
+                .iter()
+                .map(|placement| {
+                    leaves
+                        .recomposition(
+                            placement,
+                            recursion.decomposition_chunks,
+                            2 * recursion.decomposition_base_log,
+                            total_vars,
+                            1,
+                            0,
+                        )
+                        .factor()
+                })
+                .collect(),
         );
 
-        ElephantCell::new(ProductSumcheck::new(
-            squared_projection.factor(),
-            output.clone(),
-        ))
+        ElephantCell::new(ProductSumcheck::new(squared_projection, output.clone()))
     });
 
     let norm_check_sumcheck = NormCheckSumcheckContext {

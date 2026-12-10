@@ -68,6 +68,55 @@ fn evaluation_point_pair(points: &[RingElement]) -> Vec<StructuredRow> {
     ]
 }
 
+/// A seam for the tests of this crate: a hook the provers run on the fine projection image of a
+/// round, after projecting the witness and before the image is absorbed or committed. A test
+/// reads the image there, or plays a prover that sends or commits another one.
+#[cfg(test)]
+pub(crate) mod image_hook {
+    use super::{RingElement, VerticallyAlignedMatrix};
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Round {
+        Sumcheck,
+        Intermediate,
+        Simple,
+    }
+
+    pub(crate) type Image = VerticallyAlignedMatrix<RingElement>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnMut(Round, &mut Image)>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Runs `body` with `hook` installed for the provers of this thread, and removes it after,
+    /// also when `body` panics.
+    pub(crate) fn with<T>(
+        hook: impl FnMut(Round, &mut Image) + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        struct Remove;
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                HOOK.with(|slot| drop(slot.borrow_mut().take()));
+            }
+        }
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        let _remove = Remove;
+        body()
+    }
+
+    pub(super) fn run(round: Round, mut image: Image) -> Image {
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(round, &mut image);
+            }
+        });
+        image
+    }
+}
+
 enum PendingNextCommitment {
     Recursive(RecursiveCommitmentWithAux),
     Basic(BasicCommitment),
@@ -155,13 +204,22 @@ pub fn prover_round(
                 let _s = tracing::info_span!("prover_round::project_cf").entered();
                 project_coefficients(&witness, &projection_matrix)
             };
+            #[cfg(test)]
+            let projection_image_ct =
+                image_hook::run(image_hook::Round::Sumcheck, projection_image_ct);
             let rc_projection_ct = {
                 let _s = tracing::info_span!("prover_round::rc_projection_ct").entered();
-                recursive_commit(
-                    &crs,
-                    &proj_config.recursion_constant_term,
-                    &projection_image_ct.data,
-                )
+                #[cfg(not(rokoko_family = "trinomial"))]
+                let image_rows = &projection_image_ct.data;
+                // One committed row per ring element of a block's image, then the zero rows that
+                // pad the commitment's input to a power of two (see `fine_image_as_rows`).
+                #[cfg(rokoko_family = "trinomial")]
+                let image_rows = &crate::protocol::project_fine::fine_image_as_rows(
+                    &projection_image_ct,
+                    crate::protocol::project_fine::fine_image_len(config.projection_height),
+                    proj_config.recursion_constant_term.segments(),
+                );
+                recursive_commit(&crs, &proj_config.recursion_constant_term, image_rows)
             };
 
             hash_wrapper.update_with_ring_element_slice(&rc_projection_ct.most_inner_commitment());
@@ -558,6 +616,8 @@ pub fn prover_round_intermediate(
         ProjectionMatrix::new(config.projection_ratio, config.projection_height);
     projection_matrix.sample(&mut hash_wrapper);
     let projection_image_ct = project_coefficients(witness, &projection_matrix);
+    #[cfg(test)]
+    let projection_image_ct = image_hook::run(image_hook::Round::Intermediate, projection_image_ct);
     hash_wrapper.update_with_ring_element_slice(&projection_image_ct.data);
     let (batched_projection_image, fine_proj_batching_challenges) =
         batch_projection_n_times(witness, &projection_matrix, &mut hash_wrapper, false);
@@ -736,6 +796,8 @@ pub fn prover_round_simple(
     projection_matrix.sample(&mut hash_wrapper);
 
     let projection_image_ct = project_coefficients(&witness, &projection_matrix);
+    #[cfg(test)]
+    let projection_image_ct = image_hook::run(image_hook::Round::Simple, projection_image_ct);
 
     hash_wrapper.update_with_ring_element_slice(&projection_image_ct.data);
     // let projection_image = project(&witness, &projection_matrix);

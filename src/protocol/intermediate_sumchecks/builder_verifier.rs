@@ -1,6 +1,6 @@
 use crate::{
     common::{
-        config::{DEGREE, NOF_BATCHES},
+        config::{RingFamily, DEGREE, NOF_BATCHES, RING_FAMILY},
         ring_arithmetic::RingElement,
     },
     protocol::{
@@ -11,6 +11,7 @@ use crate::{
             InnerEvalFoldIntermediateVerifierContext, IntermediateVerifierSumcheckContext,
             NormCheckIntermediateVerifierContext,
         },
+        project_fine::fine_block_len,
         sumcheck_utils::{
             combiner::CombinerEvaluation,
             common::EvaluationSumcheckData,
@@ -93,7 +94,11 @@ pub fn init_intermediate_verifier(
         .collect::<Vec<_>>();
 
     let height = config.projection_height;
-    let inner_width = config.projection_ratio * height / DEGREE;
+    // One block of the witness: the columns of the projection matrix over the degree.
+    let inner_width = match RING_FAMILY {
+        RingFamily::PowerOfTwo => config.projection_ratio * height / DEGREE,
+        RingFamily::Trinomial => fine_block_len(config.projection_ratio, height),
+    };
     let blocks = config.witness_height / inner_width;
     let fine_proj_evaluations: [FineProjIntermediateVerifierContext; NOF_BATCHES] =
         std::array::from_fn(|_| {

@@ -137,8 +137,14 @@ fn bench_short_challenge(c: &mut Criterion) {
         });
     });
     group.bench_function("op_norm_sq_sparse", |bencher| {
+        #[cfg(not(rokoko_family = "trinomial"))]
         let positions: [u8; 22] = [
             0, 3, 7, 11, 17, 23, 29, 31, 37, 41, 47, 53, 59, 61, 67, 73, 79, 83, 97, 103, 109, 127,
+        ];
+        // Positions below the degree 96.
+        #[cfg(rokoko_family = "trinomial")]
+        let positions: [u8; 22] = [
+            0, 3, 7, 11, 17, 23, 29, 31, 37, 41, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 91, 95,
         ];
         let signs: [i8; 22] = [
             1, -1, 1, 1, -1, -1, 1, -1, 1, 1, -1, 1, -1, 1, 1, -1, 1, -1, -1, 1, 1, -1,

@@ -129,10 +129,9 @@ impl SumcheckContext {
                     .rhs_consistency_flatter_sumcheck
                     .borrow_mut()
                     .partial_evaluate(r);
-                fine_proj_sc
-                    .rhs_scalar_consistency_sumcheck
-                    .borrow_mut()
-                    .partial_evaluate(r);
+                for scalar in fine_proj_sc.rhs_scalar_consistency_sumchecks.iter() {
+                    scalar.borrow_mut().partial_evaluate(r);
+                }
             }
         }
 
@@ -263,7 +262,9 @@ pub struct FineProjSumcheckContext {
 
     pub lhs_consistency_flatter_sumcheck: ElephantCell<LinearSumcheck<RingElement>>,
     pub rhs_consistency_flatter_sumcheck: ElephantCell<LinearSumcheck<RingElement>>,
-    pub rhs_scalar_consistency_sumcheck: ElephantCell<LinearSumcheck<RingElement>>, // for e
+    /// For e: one scalar per row the image is committed in (`fine_image_rows`), the lifted
+    /// weights of `c_1` on the coefficients of that row's ring elements.
+    pub rhs_scalar_consistency_sumchecks: Vec<ElephantCell<LinearSumcheck<RingElement>>>,
     pub output_2: ElephantCell<DiffSumcheck<RingElement>>,
 }
 

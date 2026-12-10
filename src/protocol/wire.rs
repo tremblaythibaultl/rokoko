@@ -18,6 +18,7 @@ use crate::protocol::config::{
     NextRoundCommitment, Projection, RoundProof, SimpleConfig, SimpleRoundProof, SumcheckConfig,
     SumcheckRoundProof,
 };
+use crate::protocol::project_fine::fine_image_height;
 #[cfg(not(rokoko_family = "trinomial"))]
 use crate::protocol::snark::{ClaimsProof, WitnessShape};
 use crate::protocol::sumcheck_utils::polynomial::Polynomial;
@@ -133,7 +134,11 @@ impl Allowance {
         self.polys((config.witness_height * config.witness_decomposition_chunks).ilog2() as usize);
         self.rings(3);
         self.images(
-            config.witness_height / config.projection_ratio,
+            fine_image_height(
+                config.witness_height,
+                config.projection_ratio,
+                config.projection_height,
+            ),
             config.witness_width,
         );
         self.next(config.next.as_deref());
@@ -143,7 +148,11 @@ impl Allowance {
         self.rounds += 1;
         self.rings(config.witness_height + OPENED_POINTS * config.witness_width);
         self.images(
-            config.witness_height / config.projection_ratio,
+            fine_image_height(
+                config.witness_height,
+                config.projection_ratio,
+                config.projection_height,
+            ),
             config.witness_width,
         );
     }

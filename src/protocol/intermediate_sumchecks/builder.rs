@@ -1,6 +1,6 @@
 use crate::{
     common::{
-        config::{DEGREE, NOF_BATCHES},
+        config::{RingFamily, DEGREE, NOF_BATCHES, RING_FAMILY},
         ring_arithmetic::RingElement,
     },
     protocol::{
@@ -9,6 +9,7 @@ use crate::{
         intermediate_sumchecks::context::{
             FineProjIntermediateSumcheckContext, InnerEvalFoldIntermediateSumcheckContext,
         },
+        project_fine::fine_block_len,
         sumcheck_utils::{
             combiner::Combiner, common::HighOrderSumcheckData, elephant_cell::ElephantCell,
             linear::LinearSumcheck, product::ProductSumcheck,
@@ -87,7 +88,11 @@ pub fn init_intermediate_sumcheck(
         .collect::<Vec<InnerEvalFoldIntermediateSumcheckContext>>();
 
     let height = config.projection_height;
-    let inner_width = config.projection_ratio * height / DEGREE;
+    // One block of the witness: the columns of the projection matrix over the degree.
+    let inner_width = match RING_FAMILY {
+        RingFamily::PowerOfTwo => config.projection_ratio * height / DEGREE,
+        RingFamily::Trinomial => fine_block_len(config.projection_ratio, height),
+    };
     let blocks = config.witness_height / inner_width;
     let fine_proj_sumchecks: [FineProjIntermediateSumcheckContext; NOF_BATCHES] =
         std::array::from_fn(|_| {

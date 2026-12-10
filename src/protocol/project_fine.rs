@@ -18,6 +18,157 @@ use crate::{
     common::arithmetic::project_lanes_grouped, protocol::project_coarse::ternary_group_offsets,
 };
 
+// Shapes of the fine projection.
+//
+// `J` has `projection_height` rows and `projection_ratio * projection_height` columns, and acts
+// on coefficients. One application reads a block of the witness, the ring elements whose
+// coefficients are its columns, and writes `projection_height` coefficients, the image of the
+// block, into whole ring elements.
+//
+// For `X^N + 1` the degree divides the projection height (256), and the image fills its
+// elements. For the trinomial family (degree 96) it does not: the image of a block takes
+// `ceil(256 / 96) = 3` ring elements and the last 32 coefficients of the third are zero. Nothing
+// else is padded: the columns of `J` must fill whole ring elements, so `projection_ratio *
+// projection_height` is a multiple of the degree.
+
+/// Ring elements in one block of the witness: the columns of `J` over the degree.
+pub const fn fine_block_len(projection_ratio: usize, projection_height: usize) -> usize {
+    match RING_FAMILY {
+        RingFamily::PowerOfTwo => projection_ratio * (projection_height / DEGREE),
+        RingFamily::Trinomial => {
+            assert!(
+                (projection_ratio * projection_height) % DEGREE == 0,
+                "the columns of the projection matrix must fill whole ring elements: \
+                 projection_ratio * projection_height must be a multiple of the degree"
+            );
+            projection_ratio * projection_height / DEGREE
+        }
+    }
+}
+
+/// Ring elements holding the image of one block: its `projection_height` coefficients, rounded
+/// up to whole elements for the trinomial family.
+pub const fn fine_image_len(projection_height: usize) -> usize {
+    match RING_FAMILY {
+        RingFamily::PowerOfTwo => projection_height / DEGREE,
+        RingFamily::Trinomial => projection_height.div_ceil(DEGREE),
+    }
+}
+
+/// Blocks in a witness column of `witness_height` ring elements.
+pub const fn fine_blocks(
+    witness_height: usize,
+    projection_ratio: usize,
+    projection_height: usize,
+) -> usize {
+    match RING_FAMILY {
+        RingFamily::PowerOfTwo => (witness_height / projection_ratio) * DEGREE / projection_height,
+        RingFamily::Trinomial => {
+            let block_len = fine_block_len(projection_ratio, projection_height);
+            assert!(
+                witness_height % block_len == 0,
+                "the witness height must be a multiple of the fine projection's block"
+            );
+            witness_height / block_len
+        }
+    }
+}
+
+/// Ring elements in the image of a witness column of `witness_height` ring elements:
+/// [`fine_image_len`] per block.
+pub const fn fine_image_height(
+    witness_height: usize,
+    projection_ratio: usize,
+    projection_height: usize,
+) -> usize {
+    match RING_FAMILY {
+        RingFamily::PowerOfTwo => witness_height / projection_ratio,
+        RingFamily::Trinomial => {
+            fine_blocks(witness_height, projection_ratio, projection_height)
+                * fine_image_len(projection_height)
+        }
+    }
+}
+
+/// How many rows a sumcheck round commits the image as. For `X^N + 1` it is one row, block after
+/// block: the elements of a block are the low bits of the row index, and the batching tensor
+/// `c_1` splits into a tensor over those elements times one over the coefficients of an element.
+/// For the trinomial family `c_1` does not split along the elements, so the image is one row per
+/// element of a block: row `t` holds element `t` of every block, and has its own weights
+/// ([`image_element_weights`]).
+pub const fn fine_image_rows(projection_height: usize) -> usize {
+    match RING_FAMILY {
+        RingFamily::PowerOfTwo => 1,
+        RingFamily::Trinomial => fine_image_len(projection_height),
+    }
+}
+
+/// The weights `c_1` puts on the coefficients of element `t` of a block's image. `c_1` has one
+/// entry per row of `J`, and the image coefficients fill the block's elements in order, so
+/// coefficient `i` of element `t` is position `t DEGREE + i` and weighs `c_1[t DEGREE + i]`. The
+/// positions past the projection height are the zero padding of the last element, and weigh
+/// zero: the batched image does not depend on what they hold.
+#[cfg(rokoko_family = "trinomial")]
+pub fn image_element_weights(c_1_values: &[u64], t: usize) -> [u64; DEGREE] {
+    let mut weights = [0; DEGREE];
+    let start = (t * DEGREE).min(c_1_values.len());
+    let end = ((t + 1) * DEGREE).min(c_1_values.len());
+    weights[..end - start].copy_from_slice(&c_1_values[start..end]);
+    weights
+}
+
+/// Whether the padding of an image is zero: the coefficients past the projection height in the
+/// last ring element of every block's image, the 32 positions `256..288` of a block's three
+/// elements at height 256. An honest prover leaves them at zero, and `c_1` weighs them by zero,
+/// so the batched image cannot tell: a verifier that holds the image looks at them. `image` is in
+/// coefficient form with [`fine_image_len`] elements per block down each column, which its
+/// caller has checked.
+#[cfg(rokoko_family = "trinomial")]
+pub fn fine_image_padding_is_zero(
+    image: &VerticallyAlignedMatrix<RingElement>,
+    projection_height: usize,
+) -> bool {
+    let image_len = fine_image_len(projection_height);
+    // The coefficients of a block's last element that the rows of `J` fill.
+    let filled = projection_height - (image_len - 1) * DEGREE;
+    image.data.chunks_exact(image.height).all(|column| {
+        column
+            .chunks_exact(image_len)
+            .all(|block| block[image_len - 1].v[filled..].iter().all(|&x| x == 0))
+    })
+}
+
+/// The image of a sumcheck round as the rows it is committed in, each `witness.width * blocks`
+/// long: element `t` of block `b` of column `col`, at `(b image_len + t, col)` of `image`, goes
+/// to entry `col * blocks + b` of row `t`.
+///
+/// A commitment's input is cut into a power of two of rows, `segments`, so the three rows of a
+/// height-256 image are followed by a fourth, zero row, as the rows of the openings are when
+/// their number is not a power of two. Nothing reads the fourth row: `recursive_commit`
+/// decomposes the rows that have a placement and commits zeros in place of the others, the next
+/// round's witness has no placement for it, and neither the consistency relation nor a norm
+/// claim has a term for it.
+#[cfg(rokoko_family = "trinomial")]
+pub fn fine_image_as_rows(
+    image: &VerticallyAlignedMatrix<RingElement>,
+    image_len: usize,
+    segments: usize,
+) -> Vec<RingElement> {
+    assert!(image.height % image_len == 0 && image_len <= segments);
+    let blocks = image.height / image_len;
+    let row_len = image.width * blocks;
+    let mut rows = vec![RingElement::zero(Representation::IncompleteNTT); segments * row_len];
+    for col in 0..image.width {
+        for block in 0..blocks {
+            for t in 0..image_len {
+                rows[t * row_len + col * blocks + block]
+                    .clone_from(&image[(block * image_len + t, col)]);
+            }
+        }
+    }
+    rows
+}
+
 /// Computes J_batched = c'_1^T * J_embedded
 ///
 /// J_embedded applies dual embedding: each coefficient j ∈ {-1,0,1} becomes a polynomial
@@ -33,15 +184,17 @@ pub fn compute_j_batched(
     projection_matrix: &ProjectionMatrix,
     c_1_values: &[u64],
 ) -> Vec<RingElement> {
-    // The output has inner_width_ring = projection_ratio × (PROJECTION_HEIGHT / DEGREE)
-    // ring elements.  Each ring element j_batched[i] accumulates:
+    // The output has inner_width_ring = projection_ratio × PROJECTION_HEIGHT / DEGREE
+    // ring elements, one block of the witness.  Each ring element j_batched[i] accumulates:
     //   j_batched[i][d] = Σ_k  c_1[k] · J_embedded[k, i·DEGREE + d]
     // where J_embedded is the dual-embedded projection matrix.
     if !LAZY_REDUCTION {
         return compute_j_batched_exact(projection_matrix, c_1_values);
     }
-    let inner_width_ring =
-        projection_matrix.projection_ratio * (projection_matrix.projection_height / DEGREE);
+    let inner_width_ring = fine_block_len(
+        projection_matrix.projection_ratio,
+        projection_matrix.projection_height,
+    );
     let mut j_batched = vec![RingElement::zero(Representation::IncompleteNTT); inner_width_ring];
 
     // Initialise every coefficient to a large multiple of Q (a "halfway" value) so
@@ -164,8 +317,10 @@ fn compute_j_batched_exact(
     projection_matrix: &ProjectionMatrix,
     c_1_values: &[u64],
 ) -> Vec<RingElement> {
-    let inner_width_ring =
-        projection_matrix.projection_ratio * (projection_matrix.projection_height / DEGREE);
+    let inner_width_ring = fine_block_len(
+        projection_matrix.projection_ratio,
+        projection_matrix.projection_height,
+    );
     let sums = projection_matrix.signed_column_sums_mod(c_1_values, MOD_Q);
     sums.chunks_exact(DEGREE)
         .take(inner_width_ring)
@@ -188,8 +343,10 @@ pub fn compute_j_batched_collectively(
     if !LAZY_REDUCTION {
         return std::array::from_fn(|b| compute_j_batched_exact(projection_matrix, &c_1_values[b]));
     }
-    let inner_width_ring =
-        projection_matrix.projection_ratio * (projection_matrix.projection_height / DEGREE);
+    let inner_width_ring = fine_block_len(
+        projection_matrix.projection_ratio,
+        projection_matrix.projection_height,
+    );
     let mut j_batched: [Vec<RingElement>; NOF_BATCHES] = std::array::from_fn(|_| {
         vec![RingElement::zero(Representation::IncompleteNTT); inner_width_ring]
     });
@@ -539,15 +696,18 @@ fn project_coefficients_with<const EXACT: bool>(
     }
 
     // Allocate the output matrix for the projected result
-    // The projection reduces witness.height by projection_ratio
+    // The projection reduces witness.height by projection_ratio (for the trinomial family, each
+    // block of the witness to the `fine_image_len` ring elements of its image).
     // Result is in coefficient representation (will be packed into ring elements)
+    let image_height = fine_image_height(
+        witness.height,
+        projection_matrix.projection_ratio,
+        projection_matrix.projection_height,
+    );
     let mut image_ct = VerticallyAlignedMatrix {
-        data: vec![
-            RingElement::zero(Representation::IncompleteNTT);
-            witness.height / projection_matrix.projection_ratio * witness.width
-        ],
+        data: vec![RingElement::zero(Representation::IncompleteNTT); image_height * witness.width],
         width: witness.width,
-        height: witness.height / projection_matrix.projection_ratio,
+        height: image_height,
         used_cols: witness.width,
     };
 
@@ -558,13 +718,20 @@ fn project_coefficients_with<const EXACT: bool>(
     // Verify dimensions: each ring element in image corresponds to projection_ratio
     // ring elements in the witness (after applying the projection matrix J)
     debug_assert_eq!(image_ct.width, witness.width);
+    #[cfg(not(rokoko_family = "trinomial"))]
     debug_assert_eq!(
         image_ct.height * projection_matrix.projection_ratio,
         witness.height
     );
 
-    let out_len = projection_matrix.projection_height / DEGREE;
-    let in_len = projection_matrix.projection_ratio * out_len;
+    // A block of `in_len` witness elements projects to `out_len` image elements. The rows of `J`
+    // fill them in order, which leaves the coefficients past the projection height in the last
+    // one at zero.
+    let out_len = fine_image_len(projection_matrix.projection_height);
+    let in_len = fine_block_len(
+        projection_matrix.projection_ratio,
+        projection_matrix.projection_height,
+    );
     assert!(image_ct.height.is_multiple_of(out_len));
     let chunks = witness.used_cols * (image_ct.height / out_len);
     let masked = |inputs: &[RingElement], outputs: &mut [RingElement]| {
@@ -785,16 +952,17 @@ fn project_coefficients_with<const EXACT: bool>(
     let inputs = &witness_coeff.data[..chunks * in_len];
     let outputs = &mut image_ct.data[..chunks * out_len];
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
-    {
+    if EXACT {
+        // The grouped kernel adds its sums onto the bias, which the exact path does not set: it
+        // and its offsets are for the lazy path alone.
+        masked(inputs, outputs);
+    } else {
         let offsets = ternary_group_offsets(projection_matrix);
         for (outputs, inputs) in outputs
             .chunks_mut(LANES * out_len)
             .zip(inputs.chunks(LANES * in_len))
         {
-            // The grouped kernel adds its sums onto the bias, which the exact path does not set.
-            if EXACT
-                || !project_chunks_grouped(inputs, in_len, &offsets, projection_matrix, outputs)
-            {
+            if !project_chunks_grouped(inputs, in_len, &offsets, projection_matrix, outputs) {
                 masked(inputs, outputs);
             }
         }
@@ -829,7 +997,9 @@ fn project_coefficients_with<const EXACT: bool>(
 /// - `c'` is the batching challenge, decomposed as `c' = c'_0 ⊗ c'_1` where:
 ///   * `c'_0 ∈ Z^d` batches over coefficient blocks in the image.
 ///   * `c'_1 ∈ Z^{n_rp}` batches over `PROJECTION_HEIGHT` coefficients.
-///   * `d = (witness.height / projection_ratio) * DEGREE / PROJECTION_HEIGHT`.
+///   * `d = witness.height / (projection_ratio * PROJECTION_HEIGHT / DEGREE)`, the number of
+///     blocks ([`fine_blocks`]): a block is the `projection_ratio * PROJECTION_HEIGHT / DEGREE`
+///     ring elements whose coefficients are the columns of `J`.
 ///
 /// # Algorithm
 ///
@@ -868,8 +1038,11 @@ pub fn sample_layers(
     hash_wrapper: &mut HashWrapper,
 ) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     // Sample structured challenge layers
-    let d = (witness_height / projection_matrix.projection_ratio) * DEGREE
-        / projection_matrix.projection_height;
+    let d = fine_blocks(
+        witness_height,
+        projection_matrix.projection_ratio,
+        projection_matrix.projection_height,
+    );
 
     let c_0_layers: Vec<u64> = (0..d.ilog2())
         .map(|_| hash_wrapper.sample_u64_mod_q())
@@ -914,8 +1087,10 @@ fn batch_projection_into(
 
     // ===== Step 1: Batch projection matrix with dual embedding =====
     let j_batched = compute_j_batched(projection_matrix, &c_1_values);
-    let inner_width_ring =
-        projection_matrix.projection_ratio * (projection_matrix.projection_height / DEGREE);
+    let inner_width_ring = fine_block_len(
+        projection_matrix.projection_ratio,
+        projection_matrix.projection_height,
+    );
 
     // ===== Step 2: Apply c'_0 batching and compute final inner product =====
     // Process each column independently (no batching across columns)
@@ -1106,14 +1281,20 @@ mod tests {
         // 4. For each column: manually computing c'^t * vec(V[:, col])
         // 5. Comparing all results to ensure consistency
 
+        // Two blocks per column. The columns of `J` fill whole ring elements, so a ratio is a
+        // multiple of 3 at degree 96 and height 256: ratio 3 is a block of 8 elements.
+        let (ratio, height) = match RING_FAMILY {
+            RingFamily::PowerOfTwo => (2, 8),
+            RingFamily::Trinomial => (3, 16),
+        };
         let witness = VerticallyAlignedMatrix {
-            data: vec![RingElement::random(Representation::IncompleteNTT); 16],
+            data: vec![RingElement::random(Representation::IncompleteNTT); 2 * height],
             width: 2,
-            height: 8,
+            height,
             used_cols: 2,
         };
 
-        let mut projection_matrix = ProjectionMatrix::new(2, 256);
+        let mut projection_matrix = ProjectionMatrix::new(ratio, 256);
         let mut hash_wrapper = HashWrapper::new();
         projection_matrix.sample(&mut hash_wrapper);
 
@@ -1130,7 +1311,13 @@ mod tests {
         let c_0_values = precompute_structured_values_fast(&c_0_layers);
         let c_1_values = precompute_structured_values_fast(&c_1_layers);
 
-        let num_chunks_in_image = image_ct.height / (projection_matrix.projection_height / DEGREE);
+        // Ring elements per block of the image; the last one is zero-padded when the degree
+        // does not divide the projection height.
+        let image_len = fine_image_len(projection_matrix.projection_height);
+        let num_chunks_in_image = image_ct.height / image_len;
+        if RING_FAMILY == RingFamily::Trinomial {
+            assert_eq!((image_len, num_chunks_in_image), (3, 2));
+        }
 
         // Compute expected results for each column separately
         let mut expected_cts = vec![0u64; witness.width];
@@ -1146,8 +1333,7 @@ mod tests {
                     // Map flat coefficient index to (row, degree) in the ring element matrix
                     let row_in_chunk = coeff_idx / DEGREE; // Which ring element in this chunk
                     let deg = coeff_idx % DEGREE; // Which coefficient in that ring element
-                    let row =
-                        chunk_idx * (projection_matrix.projection_height / DEGREE) + row_in_chunk;
+                    let row = chunk_idx * image_len + row_in_chunk;
                     unsafe {
                         // The challenge at this position is c'_0[chunk] * c'_1[coeff]
                         let c_combined = multiply_mod(c_0_coeff, c_1_coeff, MOD_Q);
@@ -1189,11 +1375,16 @@ mod tests {
     #[test]
     fn coefficients_project_as_defined_in_batches_and_alone() {
         crate::common::init_common();
-        let (ratio, rows) = (32, 256);
+        // Blocks of 64 ring elements on the default ring and on the trinomial one, where a
+        // ratio is a multiple of 3.
+        let (ratio, rows) = match RING_FAMILY {
+            RingFamily::PowerOfTwo => (32, 256),
+            RingFamily::Trinomial => (24, 256),
+        };
         let mut projection_matrix = ProjectionMatrix::new(ratio, rows);
         projection_matrix.sample(&mut HashWrapper::new());
-        let out_len = rows / DEGREE;
-        let in_len = ratio * out_len;
+        let out_len = fine_image_len(rows);
+        let in_len = fine_block_len(ratio, rows);
         let (height, width, used_cols) = (in_len * 40, 3, 2);
         for bound in [Some(2048), None] {
             let mut data: Vec<RingElement> = (0..height * width)
@@ -1245,6 +1436,8 @@ mod tests {
                             "{bound:?}, column {col}, chunk {chunk}, row {row}"
                         );
                     }
+                    // The coefficients past the rows of `J` are zero padding.
+                    assert!(projected[rows..].iter().all(|&x| x == 0));
                 }
             }
         }
@@ -1259,17 +1452,25 @@ mod tests {
         }
     }
 
-    /// The exact paths against the definition, entry by entry of `J` with modular additions, for
-    /// projection heights that are multiples of the degree: the row sums of
-    /// `project_coefficients`, and the rows of `compute_j_batched_exact` read back through the
-    /// trace, `Tr(j_batched[i] X^d) / DEGREE = Σ_k c_1[k] J[k, i DEGREE + d]`.
+    /// The exact paths against the definition, entry by entry of `J` with modular additions: the
+    /// row sums of `project_coefficients`, and the rows of `compute_j_batched_exact` read back
+    /// through the trace, `Tr(j_batched[i] X^d) / DEGREE = Σ_k c_1[k] J[k, i DEGREE + d]`. The
+    /// projection heights are multiples of the degree and, for the trinomial family, also 256
+    /// and 160, whose images end in 32 coefficients of zero padding.
     #[test]
     fn exact_projection_paths_match_the_definition() {
         crate::common::init_common();
         let mut hash_wrapper = HashWrapper::new();
-        for (ratio, out_len) in [(1, 1), (2, 1), (4, 2)] {
-            let height = out_len * DEGREE;
-            let in_len = ratio * out_len;
+        let mut shapes = vec![(1, DEGREE), (2, DEGREE), (4, 2 * DEGREE)];
+        if RING_FAMILY == RingFamily::Trinomial {
+            shapes.extend([(3, 256), (6, 160)]);
+        }
+        for (ratio, height) in shapes {
+            let out_len = height.div_ceil(DEGREE);
+            let in_len = ratio * height / DEGREE;
+            assert_eq!(ratio * height, in_len * DEGREE);
+            assert_eq!(fine_image_len(height), out_len);
+            assert_eq!(fine_block_len(ratio, height), in_len);
             let mut projection_matrix = ProjectionMatrix::new(ratio, height);
             projection_matrix.sample(&mut hash_wrapper);
 
@@ -1311,8 +1512,14 @@ mod tests {
                             "ratio {ratio}, height {height}, column {col}, chunk {chunk}, row {row}"
                         );
                     }
+                    assert_eq!(projected.len(), out_len * DEGREE);
+                    assert!(
+                        projected[height..].iter().all(|&x| x == 0),
+                        "ratio {ratio}, height {height}: the image is zero past row {height}"
+                    );
                 }
             }
+            assert_eq!(image.height, chunks * out_len);
 
             for top in [false, true] {
                 let c_1_values: Vec<u64> = (0..height)
@@ -1387,6 +1594,271 @@ mod tests {
         let mut image = image.data[0].clone();
         image.to_representation(Representation::IncompleteNTT);
         assert_eq!((&image * &e).trace_over_degree(), expected);
+    }
+
+    /// Height 256 at degree 96: the image of a block is three ring elements, 256 coefficients
+    /// then 32 of zero padding, and `c_1` weighs position `p = 96 t + i` of them by `c_1[p]`.
+    /// What the verifiers rely on: `Tr(<j_batched, W>) / DEGREE` is `Σ_{p < 256} c_1[p] V[p]`, and
+    /// so is `Σ_t Tr(e_t V_t) / DEGREE` for the lifts `e_t` of [`image_element_weights`], whatever
+    /// the padding of `V` holds.
+    #[cfg(rokoko_family = "trinomial")]
+    #[test]
+    fn the_batching_tensor_covers_the_256_positions_of_the_padded_image() {
+        use crate::common::ring_arithmetic::trace_dual_coefficients;
+
+        crate::common::init_common();
+        let mut hash_wrapper = HashWrapper::new();
+        let (ratio, height) = (3, 256);
+        let mut projection_matrix = ProjectionMatrix::new(ratio, height);
+        projection_matrix.sample(&mut hash_wrapper);
+        // 3 * 256 columns are 8 ring elements.
+        let block_len = 8;
+        let witness = VerticallyAlignedMatrix {
+            data: (0..block_len)
+                .map(|_| RingElement::random(Representation::IncompleteNTT))
+                .collect(),
+            width: 1,
+            height: block_len,
+            used_cols: 1,
+        };
+        let image = project_coefficients(&witness, &projection_matrix);
+        assert_eq!(image.data.len(), 3);
+        let padding = height - 2 * DEGREE..DEGREE;
+        assert_eq!(padding.len(), 32);
+        assert!(image
+            .data
+            .iter()
+            .all(|x| x.representation == Representation::Coefficients));
+        assert!(image.data[2].v[padding.clone()].iter().all(|&x| x == 0));
+
+        let c_1_values: Vec<u64> = (0..height)
+            .map(|_| hash_wrapper.sample_u64_mod_q())
+            .collect();
+        // The definition, over the positions 0..256 of the image coefficients in order.
+        let positions: Vec<u64> = image.data.iter().flat_map(|x| x.v).collect();
+        let expected = (0..height).fold(0, |acc, p| unsafe {
+            add_mod(acc, multiply_mod(c_1_values[p], positions[p], MOD_Q), MOD_Q)
+        });
+
+        for t in 0..3 {
+            let weights = image_element_weights(&c_1_values, t);
+            for i in 0..DEGREE {
+                let p = t * DEGREE + i;
+                let weight = if p < height { c_1_values[p] } else { 0 };
+                assert_eq!(weights[i], weight, "element {t}, coefficient {i}");
+            }
+        }
+
+        let j_batched = compute_j_batched(&projection_matrix, &c_1_values);
+        assert_eq!(j_batched.len(), block_len);
+        let mut batched = RingElement::zero(Representation::IncompleteNTT);
+        for (row, w) in j_batched.iter().zip(witness.data.iter()) {
+            batched += &(row * w);
+        }
+        assert_eq!(batched.trace_over_degree(), expected);
+
+        let through_the_lifts = |image: &[RingElement]| {
+            let mut sum = RingElement::zero(Representation::IncompleteNTT);
+            for (t, v) in image.iter().enumerate() {
+                let mut e = RingElement::zero(Representation::Coefficients);
+                e.v = image_element_weights(&c_1_values, t);
+                trace_dual_coefficients(&mut e.v);
+                e.to_representation(Representation::IncompleteNTT);
+                e.conjugate_in_place();
+                let mut v = v.clone();
+                v.to_representation(Representation::IncompleteNTT);
+                sum += &(&v * &e);
+            }
+            sum.trace_over_degree()
+        };
+        assert_eq!(through_the_lifts(&image.data), expected);
+
+        // The padding carries no weight: any values there leave the batched image as it is.
+        let mut filled = image.data.clone();
+        for x in filled[2].v[padding].iter_mut() {
+            *x = hash_wrapper.sample_u64_mod_q();
+        }
+        assert_ne!(filled[2], image.data[2]);
+        assert_eq!(through_the_lifts(&filled), expected);
+    }
+
+    /// The consistency relation of a sumcheck round for the trinomial family, as its loaders set
+    /// it up. The image is committed as one row per ring element of a block
+    /// ([`fine_image_as_rows`]): row `t` holds element `t` of every block of every column, and
+    /// `e_t` lifts the weights `c_1` puts on that element. With `B` the batched projection and
+    /// `V_t` the rows,
+    ///
+    /// ```text
+    /// Tr(<B, c_2>) = Σ_t Tr(e_t <c_2 ⊗ c_0, V_t>),
+    /// ```
+    ///
+    /// and both sides are `Σ c_2[col] c_0[block] c_1[p] V[col, block, p]` over the columns, the
+    /// blocks and the 256 positions of a block's image.
+    #[cfg(rokoko_family = "trinomial")]
+    #[test]
+    fn the_consistency_relation_holds_over_the_image_rows() {
+        use crate::common::ring_arithmetic::trace_dual_coefficients;
+
+        crate::common::init_common();
+        // Ratio 3 at height 256: blocks of 8 ring elements, 8 of them per column.
+        let (ratio, block_len, blocks, width) = (3, 8, 8, 4);
+        let witness = VerticallyAlignedMatrix {
+            data: (0..width * blocks * block_len)
+                .map(|_| RingElement::random(Representation::IncompleteNTT))
+                .collect(),
+            width,
+            height: blocks * block_len,
+            used_cols: width,
+        };
+        let mut projection_matrix = ProjectionMatrix::new(ratio, 256);
+        let mut hash_wrapper = HashWrapper::new();
+        projection_matrix.sample(&mut hash_wrapper);
+
+        let image_ct = project_coefficients(&witness, &projection_matrix);
+        let image_len = fine_image_len(256);
+        assert_eq!(image_len, 3);
+        assert_eq!(fine_image_rows(256), 3);
+        assert_eq!(image_ct.height, blocks * image_len);
+
+        let mut batched = vec![RingElement::zero(Representation::IncompleteNTT); width];
+        let challenges = batch_projection_into(
+            &mut batched,
+            &witness,
+            &projection_matrix,
+            &mut hash_wrapper,
+            false,
+        );
+        let (c_0, c_1, c_2) = (
+            &challenges.c_0_values,
+            &challenges.c_1_values,
+            &challenges.c_2_values,
+        );
+        assert_eq!((c_0.len(), c_1.len(), c_2.len()), (blocks, 256, width));
+
+        // The definition.
+        let mut expected = 0;
+        for col in 0..width {
+            for block in 0..blocks {
+                let positions: Vec<u64> = (0..image_len)
+                    .flat_map(|t| image_ct[(block * image_len + t, col)].v)
+                    .collect();
+                for p in 0..256 {
+                    unsafe {
+                        let weight = multiply_mod(c_2[col], c_0[block], MOD_Q);
+                        let weight = multiply_mod(weight, c_1[p], MOD_Q);
+                        let term = multiply_mod(weight, positions[p], MOD_Q);
+                        expected = add_mod(expected, term, MOD_Q);
+                    }
+                }
+            }
+        }
+
+        let mut lhs = RingElement::zero(Representation::IncompleteNTT);
+        for col in 0..width {
+            lhs +=
+                &(&batched[col] * &RingElement::constant(c_2[col], Representation::IncompleteNTT));
+        }
+        assert_eq!(lhs.trace_over_degree(), expected);
+
+        let segments = 4;
+        let row_len = width * blocks;
+        let rows = fine_image_as_rows(&image_ct, image_len, segments);
+        assert_eq!(rows.len(), segments * row_len);
+        assert!(rows[image_len * row_len..]
+            .iter()
+            .all(|x| x.v.iter().all(|&c| c == 0)));
+        let flatter = tensor_product_u64(c_2, c_0);
+        let mut rhs = RingElement::zero(Representation::IncompleteNTT);
+        for t in 0..image_len {
+            let mut row = RingElement::zero(Representation::IncompleteNTT);
+            for (v, &weight) in rows[t * row_len..(t + 1) * row_len].iter().zip(&flatter) {
+                let mut v = v.clone();
+                v.to_representation(Representation::IncompleteNTT);
+                row += &(&v * &RingElement::constant(weight, Representation::IncompleteNTT));
+            }
+            let mut e = RingElement::zero(Representation::Coefficients);
+            e.v = image_element_weights(c_1, t);
+            trace_dual_coefficients(&mut e.v);
+            e.to_representation(Representation::IncompleteNTT);
+            e.conjugate_in_place();
+            rhs += &(&row * &e);
+        }
+        assert_eq!(rhs.trace_over_degree(), expected);
+    }
+
+    /// The padding of an image is the positions `projection_height..` of each block's ring
+    /// elements taken in order, 256..288 at height 256: a single non-zero coefficient makes
+    /// [`fine_image_padding_is_zero`] false exactly there, in whichever block and column, and an
+    /// image filled everywhere else passes.
+    #[cfg(rokoko_family = "trinomial")]
+    #[test]
+    fn the_padding_of_an_image_is_what_lies_past_the_projection_height() {
+        let mut hash_wrapper = HashWrapper::new();
+        for (height, image_len) in [(256, 3), (160, 2), (200, 3)] {
+            let (blocks, width) = (3, 2);
+            let mut image = VerticallyAlignedMatrix {
+                data: vec![
+                    RingElement::zero(Representation::Coefficients);
+                    blocks * image_len * width
+                ],
+                width,
+                height: blocks * image_len,
+                used_cols: width,
+            };
+            assert!(fine_image_padding_is_zero(&image, height));
+            for col in 0..width {
+                for block in 0..blocks {
+                    for p in 0..image_len * DEGREE {
+                        let at = (block * image_len + p / DEGREE, col);
+                        image[at].v[p % DEGREE] = if p % 2 == 0 { 1 } else { MOD_Q - 1 };
+                        assert_eq!(
+                            fine_image_padding_is_zero(&image, height),
+                            p < height,
+                            "height {height}, column {col}, block {block}, position {p}"
+                        );
+                        image[at].v[p % DEGREE] = 0;
+                    }
+                }
+            }
+            for col in 0..width {
+                for block in 0..blocks {
+                    for p in 0..height {
+                        image[(block * image_len + p / DEGREE, col)].v[p % DEGREE] =
+                            1 + hash_wrapper.sample_u64_mod_q() % (MOD_Q - 1);
+                    }
+                }
+            }
+            assert!(fine_image_padding_is_zero(&image, height));
+        }
+    }
+
+    /// The columns of `J` fill whole ring elements, and a matrix that would leave one partly
+    /// filled is refused. At height 256 and degree 96 a ratio `r` gives `256 r` columns, a
+    /// multiple of 96 exactly when 3 divides `r`, and then a block of `8 r / 3` ring elements.
+    #[cfg(rokoko_family = "trinomial")]
+    #[test]
+    fn the_projection_ratio_is_a_multiple_of_3_at_height_256() {
+        for ratio in 1..=96 {
+            let block_len = std::panic::catch_unwind(|| fine_block_len(ratio, 256));
+            if ratio % 3 == 0 {
+                assert_eq!(block_len.ok(), Some(8 * ratio / 3), "ratio {ratio}");
+            } else {
+                let payload = block_len.expect_err("a ratio off a multiple of 3 is refused");
+                let message = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                assert!(
+                    message.starts_with("the columns of the projection matrix must fill whole"),
+                    "ratio {ratio}: {message}"
+                );
+            }
+        }
+        // Other heights: 8 rows fill an element at ratio 12, 160 rows fill 5 at ratio 3.
+        assert_eq!(fine_block_len(12, 8), 1);
+        assert_eq!(fine_block_len(3, 160), 5);
+        assert!(std::panic::catch_unwind(|| fine_block_len(11, 8)).is_err());
     }
 
     /// The exact paths taken past `LAZY_REDUCTION` reproduce the biased kernels. Not for the
@@ -1523,6 +1995,10 @@ mod tests {
         }
     }
 
+    // For `X^N + 1`, where `c_1` splits along the ring elements of a block's image into
+    // `e_0 ⊗ e_1`. It does not for the trinomial family, whose relation is checked in
+    // `the_consistency_relation_holds_over_the_image_rows`.
+    #[cfg(not(rokoko_family = "trinomial"))]
     #[test]
     fn test_const_term_relation_to_prove() {
         let witness = VerticallyAlignedMatrix {
@@ -1616,8 +2092,6 @@ mod tests {
             for (i, &val) in e_1_values.iter().enumerate() {
                 e.v[i as usize] = val;
             }
-            #[cfg(rokoko_family = "trinomial")]
-            crate::common::ring_arithmetic::trace_dual_coefficients(&mut e.v);
             e.from_coefficients_to_strided_coefficients();
             e.from_strided_coefficients_to_incomplete_ntt_representation();
             e.conjugate_in_place();

@@ -103,7 +103,9 @@ pub struct FineProjVerifierContext {
     pub lhs_consistency_flatter_evaluation: ElephantCell<RingToFieldWrapperEvaluation>,
     pub rhs_consistency_flatter_evaluation: ElephantCell<RingToFieldWrapperEvaluation>,
 
-    pub rhs_scalar_consistency_evaluation: ElephantCell<BasicEvaluationLinearSumcheck<RingElement>>,
+    /// One scalar per row the image is committed in, as on the prover side.
+    pub rhs_scalar_consistency_evaluations:
+        Vec<ElephantCell<BasicEvaluationLinearSumcheck<RingElement>>>,
 
     pub output_2: ElephantCell<DiffSumcheckEvaluation>,
 }

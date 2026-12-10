@@ -1,7 +1,7 @@
 use crate::{
     common::{
         arithmetic::precompute_structured_values_fast,
-        config::{DEGREE, NOF_BATCHES, NUM_SLOTS},
+        config::{NOF_BATCHES, NUM_SLOTS},
         projection_matrix::ProjectionMatrix,
         ring_arithmetic::{FieldExtension, Representation, RingElement},
         structured_row::{PreprocessedRow, StructuredRow},
@@ -11,6 +11,11 @@ use crate::{
         sumchecks::helpers::{projection_flatter_1_times_matrix, split_projection_flatter},
     },
 };
+
+#[cfg(not(rokoko_family = "trinomial"))]
+use crate::common::config::DEGREE;
+#[cfg(rokoko_family = "trinomial")]
+use crate::protocol::project_fine::{fine_image_rows, image_element_weights};
 
 use super::context_verifier::VerifierSumcheckContext;
 
@@ -143,7 +148,11 @@ pub fn load_verifier_sumcheck_data(
                 .load_from(c_0_field);
 
             // consistency cehck between embedded constant terms
-            let (e_0_layers, e) = {
+            // For `X^N + 1` the image is one row and `c_1` splits along the ring elements of a
+            // block's image into `e_0 \otimes e_1`. `Tr(e x) / DEGREE = <e_1, cf(x)>`: the
+            // conjugation is the trace-dual lift of `e_1`.
+            #[cfg(not(rokoko_family = "trinomial"))]
+            let (e_0_layers, e_rows) = {
                 let mut e_0_layers = Vec::new();
                 let mut e_1_layers = Vec::new();
                 for (i, &layer) in challenges.c_1_layers.iter().enumerate() {
@@ -159,14 +168,32 @@ pub fn load_verifier_sumcheck_data(
                 for (i, &val) in e_1_values.iter().enumerate() {
                     e.v[i as usize] = val;
                 }
-                // `Tr(e x) / DEGREE = <e_1, cf(x)>`: the trace-dual lift of `e_1`, which is the
-                // conjugation alone for `X^N + 1`.
-                #[cfg(rokoko_family = "trinomial")]
-                crate::common::ring_arithmetic::trace_dual_coefficients(&mut e.v);
                 e.from_coefficients_to_strided_coefficients();
                 e.from_strided_coefficients_to_incomplete_ntt_representation();
                 e.conjugate_in_place();
-                (e_0_layers, e)
+                (e_0_layers, vec![e])
+            };
+            // For the trinomial family the image is one row per ring element of a block's image,
+            // each flattened by c_2 \otimes c_0 alone, and row `t` has its own `e_t`: the weights
+            // `c_1` puts on the coefficients of element `t`, the positions `t DEGREE..` of the
+            // image with zero on its padding, lifted so that
+            // `Tr(e_t x) / DEGREE = <weights, cf(x)>`.
+            #[cfg(rokoko_family = "trinomial")]
+            let (e_0_layers, e_rows) = {
+                let c_1_values = precompute_structured_values_fast(&challenges.c_1_layers);
+                let e_rows: Vec<RingElement> =
+                    (0..fine_image_rows(projection_matrix.projection_height))
+                        .map(|t| {
+                            let mut e = RingElement::zero(Representation::Coefficients);
+                            e.v = image_element_weights(&c_1_values, t);
+                            crate::common::ring_arithmetic::trace_dual_coefficients(&mut e.v);
+                            e.from_coefficients_to_strided_coefficients();
+                            e.from_strided_coefficients_to_incomplete_ntt_representation();
+                            e.conjugate_in_place();
+                            e
+                        })
+                        .collect();
+                (Vec::<u64>::new(), e_rows)
             };
 
             let lhs_layers_fields = StructuredRow {
@@ -205,10 +232,19 @@ pub fn load_verifier_sumcheck_data(
                 .borrow_mut()
                 .load_from(rhs_layers_field);
 
-            fine_proj_eval.sumchecks[batch_idx]
-                .rhs_scalar_consistency_evaluation
-                .borrow_mut()
-                .load_from(&vec![e]);
+            assert_eq!(
+                e_rows.len(),
+                fine_proj_eval.sumchecks[batch_idx]
+                    .rhs_scalar_consistency_evaluations
+                    .len()
+            );
+            for (scalar, e) in fine_proj_eval.sumchecks[batch_idx]
+                .rhs_scalar_consistency_evaluations
+                .iter()
+                .zip(e_rows)
+            {
+                scalar.borrow_mut().load_from(&vec![e]);
+            }
         }
     }
     // Load combiner challenges

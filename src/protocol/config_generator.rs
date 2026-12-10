@@ -1,8 +1,9 @@
-use crate::common::config::NOF_BATCHES;
+use crate::common::config::{RingFamily, NOF_BATCHES, RING_FAMILY};
 use crate::protocol::commitment::{block_sizes, Placement, Prefix, RecursionConfig};
 use crate::protocol::config::{
     Config, FineProjectionConfig, IntermediateConfig, Projection, SimpleConfig, SumcheckConfig,
 };
+use crate::protocol::project_fine::{fine_blocks, fine_image_rows};
 
 /// The batched projection is committed as one row of all `NOF_BATCHES` batches when that row is
 /// a power of two long, and otherwise as one row per batch, padded like the openings.
@@ -269,8 +270,22 @@ impl AuxSumcheckConfig {
                 recursion_constant_term,
                 recursion_batched_projection,
             } => {
-                let constant_term_size =
-                    self.witness_height * self.witness_width / self.projection_ratio;
+                // The image is committed in `fine_image_rows` rows: all of it in one row for
+                // `X^N + 1`, and for the trinomial family one row per ring element of a block's
+                // image, each holding that element of every block of every column.
+                let constant_term_size = match RING_FAMILY {
+                    RingFamily::PowerOfTwo => {
+                        self.witness_height * self.witness_width / self.projection_ratio
+                    }
+                    RingFamily::Trinomial => {
+                        self.witness_width
+                            * fine_blocks(
+                                self.witness_height,
+                                self.projection_ratio,
+                                self.projection_height,
+                            )
+                    }
+                };
                 self.collect_recursion_components(
                     recursion_constant_term,
                     "projection_constant_term",
@@ -280,7 +295,7 @@ impl AuxSumcheckConfig {
                         "projection_recursion".to_string(),
                         "constant_term".to_string(),
                     ],
-                    1,
+                    fine_image_rows(self.projection_height),
                 );
 
                 let rows = batched_projection_rows();
@@ -406,7 +421,7 @@ impl AuxSumcheckConfig {
                         "projection_recursion".to_string(),
                         "constant_term".to_string(),
                     ],
-                    1,
+                    fine_image_rows(self.projection_height),
                 );
 
                 let batched_projection = self.build_recursion_config(
@@ -562,7 +577,12 @@ mod tests {
             exact_projection_norm: false,
             witness_height: 512,
             witness_width: 16,
-            projection_ratio: 64,
+            // A fine projection's columns fill whole ring elements: at height 8 the ratio is a
+            // multiple of 12 for the trinomial family's degree 96.
+            projection_ratio: match RING_FAMILY {
+                RingFamily::PowerOfTwo => 64,
+                RingFamily::Trinomial => 96,
+            },
             projection_height: 8,
             basic_commitment_rank: 2,
             nof_openings: 1,

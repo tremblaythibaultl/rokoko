@@ -28,7 +28,8 @@ use crate::{
             open_at,
         },
         project_fine::{
-            verifier_sample_projection_challenges_collectively, BatchedProjectionChallengesSuccinct,
+            fine_image_height, fine_image_len, verifier_sample_projection_challenges_collectively,
+            BatchedProjectionChallengesSuccinct,
         },
         sumcheck_utils::polynomial::Polynomial,
         sumchecks::{
@@ -364,7 +365,8 @@ pub fn verifier_round_intermediate(
         )
     };
 
-    let rows_per_chunk = config.projection_height / DEGREE;
+    // Ring elements per block of the image.
+    let rows_per_chunk = fine_image_len(config.projection_height);
 
     // constant term consistency
     {
@@ -378,6 +380,12 @@ pub fn verifier_round_intermediate(
                 config.projection_height,
                 "c_1_values length mismatch."
             );
+            // `c_1` over the positions of a block's image, element by element: zero on the
+            // padding that follows the projection height in the last element.
+            #[cfg(rokoko_family = "trinomial")]
+            let element_weights: Vec<[u64; DEGREE]> = (0..rows_per_chunk)
+                .map(|t| crate::protocol::project_fine::image_element_weights(&c_1_values, t))
+                .collect();
 
             for col in 0..config.witness_width {
                 let mut expected_ct = 0u64;
@@ -385,12 +393,18 @@ pub fn verifier_round_intermediate(
                 for row in 0..round_proof.projection_image_ct.height {
                     let chunk_idx = row / rows_per_chunk;
                     let c_0_coeff = c_0_values[chunk_idx];
-                    let c_1_offset = (row % rows_per_chunk) * DEGREE;
+                    #[cfg(not(rokoko_family = "trinomial"))]
+                    let c_1_row = {
+                        let c_1_offset = (row % rows_per_chunk) * DEGREE;
+                        unsafe { c_1_values.as_ptr().add(c_1_offset) }
+                    };
+                    #[cfg(rokoko_family = "trinomial")]
+                    let c_1_row = element_weights[row % rows_per_chunk].as_ptr();
 
                     unsafe {
                         eltwise_mult_mod(
                             temp.v.as_mut_ptr(),
-                            c_1_values.as_ptr().add(c_1_offset),
+                            c_1_row,
                             round_proof.projection_image_ct[(row, col)].v.as_ptr(),
                             DEGREE as u64,
                             MOD_Q,
@@ -553,6 +567,10 @@ pub fn verifier_round_intermediate(
 /// `Σ_j <c_1[DEGREE j..], cf(image[(j, col)])> mod q`, which `Tr/phi` of the batched projection
 /// image of column `col` must equal. `EXACT` reduces every addition; without it the residues are
 /// added unreduced, which fits the `u64` under `LAZY_REDUCTION` only.
+///
+/// `c_1` covers the positions of the image coefficients in order. For the trinomial family the
+/// last ring element of the image ends in zero padding, past the length of `c_1`: those
+/// coefficients weigh zero, so the sum is over the `c_1.len()` positions whatever they hold.
 #[inline(always)]
 fn batched_image_sum<const EXACT: bool>(
     c_1_values: &[u64],
@@ -561,11 +579,17 @@ fn batched_image_sum<const EXACT: bool>(
     temp: &mut RingElement,
 ) -> u64 {
     let mut expected_ct = 0;
-    for j in 0..c_1_values.len() / DEGREE {
+    for j in 0..fine_image_len(c_1_values.len()) {
+        #[cfg(not(rokoko_family = "trinomial"))]
+        let c_1_row = unsafe { c_1_values.as_ptr().add(DEGREE * j) };
+        #[cfg(rokoko_family = "trinomial")]
+        let element_weights = crate::protocol::project_fine::image_element_weights(c_1_values, j);
+        #[cfg(rokoko_family = "trinomial")]
+        let c_1_row = element_weights.as_ptr();
         unsafe {
             eltwise_mult_mod(
                 temp.v.as_mut_ptr(),
-                c_1_values.as_ptr().add(DEGREE * j),
+                c_1_row,
                 image[(j, col)].v.as_ptr(),
                 DEGREE as u64,
                 MOD_Q,
@@ -761,9 +785,17 @@ pub fn verifier_round_simple(
         let c_1_layers = &challenges[i].c_1_layers;
         let c_1_values = precompute_structured_values_fast(&c_1_layers);
 
+        #[cfg(not(rokoko_family = "trinomial"))]
         debug_assert_eq!(
             c_1_values.len(),
             round_proof.projection_image_ct.height * DEGREE,
+            "c_1_values length mismatch."
+        );
+        // The image's last ring element is padded past the length of `c_1`.
+        #[cfg(rokoko_family = "trinomial")]
+        debug_assert_eq!(
+            fine_image_len(c_1_values.len()),
+            round_proof.projection_image_ct.height,
             "c_1_values length mismatch."
         );
 
@@ -882,7 +914,7 @@ fn expect_opening_rhs(
 }
 
 /// The projection images of a round with a fine projection: the constant terms, one row per
-/// `projection_ratio` witness rows, and `NOF_BATCHES` batched rows.
+/// `projection_ratio` witness rows (`fine_image_height` of them), and `NOF_BATCHES` batched rows.
 fn expect_projection_images(
     what: &str,
     projection_image_ct: &VerticallyAlignedMatrix<RingElement>,
@@ -899,6 +931,28 @@ fn expect_projection_images(
         &format!("{what} batched_projection_image (height, width, entries)"),
         horizontal_shape(batched_projection_image),
         (NOF_BATCHES, width, NOF_BATCHES * width),
+    );
+}
+
+/// The padding of a projection image sent in the clear is zero. For the trinomial family the
+/// image of a block is three ring elements at height 256 and the rows of `J` fill the first 256
+/// of their 288 coefficients. `c_1` weighs the other 32 by zero, so the constant-term check
+/// passes whatever they hold: they are zero in the image the protocol defines, and the verifier
+/// refuses anything else, rather than leave a prover coefficients that only the transcript and
+/// the norm bound see. Run after [`expect_projection_images`], which establishes the shape this
+/// reads.
+#[cfg(rokoko_family = "trinomial")]
+fn expect_zero_image_padding(
+    what: &str,
+    projection_image_ct: &VerticallyAlignedMatrix<RingElement>,
+    projection_height: usize,
+) {
+    assert!(
+        crate::protocol::project_fine::fine_image_padding_is_zero(
+            projection_image_ct,
+            projection_height
+        ),
+        "proof shape: {what} projection_image_ct has non-zero padding coefficients"
     );
 }
 
@@ -1049,8 +1103,18 @@ fn check_intermediate_round_shape(
         "intermediate round",
         &proof.projection_image_ct,
         &proof.batched_projection_image,
-        config.witness_height / config.projection_ratio,
+        fine_image_height(
+            config.witness_height,
+            config.projection_ratio,
+            config.projection_height,
+        ),
         config.witness_width,
+    );
+    #[cfg(rokoko_family = "trinomial")]
+    expect_zero_image_padding(
+        "intermediate round",
+        &proof.projection_image_ct,
+        config.projection_height,
     );
 }
 
@@ -1077,8 +1141,18 @@ fn check_simple_round_shape(
         "simple round",
         &proof.projection_image_ct,
         &proof.batched_projection_image,
-        config.witness_height / config.projection_ratio,
+        fine_image_height(
+            config.witness_height,
+            config.projection_ratio,
+            config.projection_height,
+        ),
         config.witness_width,
+    );
+    #[cfg(rokoko_family = "trinomial")]
+    expect_zero_image_padding(
+        "simple round",
+        &proof.projection_image_ct,
+        config.projection_height,
     );
     expect_opening_rhs(
         "simple round",
@@ -1093,48 +1167,56 @@ mod tests {
     use super::*;
 
     /// The simple round's expected trace against the definition, with every addition reduced and,
-    /// where the modulus allows it, with one reduction at the end.
+    /// where the modulus allows it, with one reduction at the end. `c_1` covers the positions of
+    /// the image coefficients in order: two full ring elements and, for the trinomial family, the
+    /// 256 positions of a height-256 image, whose third element ends in 32 coefficients that
+    /// `c_1` does not reach. They are random here and must not enter the sum.
     #[test]
     fn batched_image_sums_match_the_definition() {
-        let (height, width) = (2, 3);
-        let mut data: Vec<RingElement> = (0..height * width)
-            .map(|_| RingElement::random(Representation::Coefficients))
-            .collect();
-        data[0] = RingElement::all(MOD_Q - 1, Representation::Coefficients);
-        let image = VerticallyAlignedMatrix {
-            data,
-            width,
-            height,
-            used_cols: width,
-        };
-        let mut hash_wrapper = HashWrapper::new();
-        let c_1_values: Vec<u64> = (0..height * DEGREE)
-            .map(|i| match i % 4 {
-                0 => MOD_Q - 1,
-                _ => hash_wrapper.sample_u64_mod_q(),
-            })
-            .collect();
-        let mut temp = RingElement::zero(Representation::Coefficients);
-        for col in 0..width {
-            let mut expected = 0u128;
-            for j in 0..height {
-                for l in 0..DEGREE {
-                    let term = c_1_values[DEGREE * j + l] as u128 * image[(j, col)].v[l] as u128;
+        let mut shapes = vec![(2, 2 * DEGREE)];
+        if cfg!(rokoko_family = "trinomial") {
+            shapes.push((3, 256));
+        }
+        for (height, positions) in shapes {
+            let width = 3;
+            let mut data: Vec<RingElement> = (0..height * width)
+                .map(|_| RingElement::random(Representation::Coefficients))
+                .collect();
+            data[0] = RingElement::all(MOD_Q - 1, Representation::Coefficients);
+            let image = VerticallyAlignedMatrix {
+                data,
+                width,
+                height,
+                used_cols: width,
+            };
+            let mut hash_wrapper = HashWrapper::new();
+            let c_1_values: Vec<u64> = (0..positions)
+                .map(|i| match i % 4 {
+                    0 => MOD_Q - 1,
+                    _ => hash_wrapper.sample_u64_mod_q(),
+                })
+                .collect();
+            let mut temp = RingElement::zero(Representation::Coefficients);
+            for col in 0..width {
+                let mut expected = 0u128;
+                for p in 0..positions {
+                    let (j, l) = (p / DEGREE, p % DEGREE);
+                    let term = c_1_values[p] as u128 * image[(j, col)].v[l] as u128;
                     expected = (expected + term) % MOD_Q as u128;
                 }
-            }
-            let expected = expected as u64;
-            assert_eq!(
-                batched_image_sum::<true>(&c_1_values, &image, col, &mut temp),
-                expected,
-                "column {col}"
-            );
-            if LAZY_REDUCTION {
+                let expected = expected as u64;
                 assert_eq!(
-                    batched_image_sum::<false>(&c_1_values, &image, col, &mut temp),
+                    batched_image_sum::<true>(&c_1_values, &image, col, &mut temp),
                     expected,
-                    "column {col}"
+                    "{positions} positions, column {col}"
                 );
+                if LAZY_REDUCTION {
+                    assert_eq!(
+                        batched_image_sum::<false>(&c_1_values, &image, col, &mut temp),
+                        expected,
+                        "{positions} positions, column {col}"
+                    );
+                }
             }
         }
     }

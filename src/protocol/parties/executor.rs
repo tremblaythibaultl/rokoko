@@ -388,11 +388,22 @@ mod tests {
         SumcheckRoundProof,
     };
     use crate::protocol::crs::{VerifierCRS, CRS};
+    use crate::protocol::parties::prover::image_hook;
     use crate::protocol::sumcheck::{init_sumcheck, SumcheckContext};
     use crate::protocol::sumchecks::{
         builder_verifier::init_verifier, context_verifier::VerifierSumcheckContext,
     };
     use crate::protocol::wire;
+
+    /// The ratio of the fine projection in the sumcheck rounds below, at projection height 256.
+    /// The columns of the projection matrix fill whole ring elements, so for the trinomial
+    /// family's degree 96 a ratio is a multiple of 3, and a block's image is three ring elements
+    /// where `X^128 + 1` has two: at ratio 48 the round's output still fits the 4096 elements of
+    /// the next round's witness, which it would not at 24.
+    const FINE_RATIO: usize = match crate::common::config::RING_FAMILY {
+        crate::common::config::RingFamily::PowerOfTwo => 32,
+        crate::common::config::RingFamily::Trinomial => 48,
+    };
 
     /// An honest proof of one round of `config`, with the statement a verifier checks it against.
     /// The input witness is decomposed into two element-major chunks, which is the top-level
@@ -639,6 +650,16 @@ mod tests {
         fn one() -> RingElement {
             RingElement::constant(1, Representation::IncompleteNTT)
         }
+        /// One ring element less in every column.
+        fn drop_last_row(image: &mut crate::common::matrix::VerticallyAlignedMatrix<RingElement>) {
+            let height = image.height;
+            let mut index = 0;
+            image.data.retain(|_| {
+                index += 1;
+                index % height != 0
+            });
+            image.height -= 1;
+        }
         fn simple_commitment(
             commitment: &mut Option<NextRoundCommitment>,
         ) -> &mut crate::common::matrix::HorizontallyAlignedMatrix<RingElement> {
@@ -693,6 +714,9 @@ mod tests {
             ("a projection image with no used columns", |p| {
                 simple(p).projection_image_ct.used_cols = 0
             }),
+            ("a projection image one ring element short", |p| {
+                drop_last_row(&mut simple(p).projection_image_ct)
+            }),
             (
                 "a folded witness with more used columns than columns",
                 |p| simple(p).folded_witness.used_cols = 77,
@@ -729,6 +753,10 @@ mod tests {
             (
                 "an intermediate projection image with no used columns",
                 |p| intermediate(p).projection_image_ct.used_cols = 0,
+            ),
+            (
+                "an intermediate projection image one ring element short",
+                |p| drop_last_row(&mut intermediate(p).projection_image_ct),
             ),
             ("a recursive commitment out of an intermediate round", |p| {
                 intermediate(p).next_round_commitment =
@@ -797,7 +825,7 @@ mod tests {
             exact_projection_norm: false,
             witness_height: 1024,
             witness_width: 16,
-            projection_ratio: 32,
+            projection_ratio: FINE_RATIO,
             projection_height: 256,
             basic_commitment_rank: 3,
             nof_openings: 3,
@@ -1017,6 +1045,370 @@ mod tests {
         round_trip(&sumcheck_config(intermediate_aux()));
     }
 
+    /// `intermediate_aux` with four blocks in the fine projection of its intermediate round,
+    /// where the fixture above has one: a block is `DEGREE / 4 * 256 / DEGREE = 64` of the 256
+    /// witness rows on every ring. The verifier of the round weighs the image of block `b` by
+    /// `c_0[b]`, which one block does not tell apart from weighing every block by `c_0[0]`.
+    fn intermediate_blocks_aux() -> crate::protocol::config_generator::AuxSumcheckConfig {
+        use crate::common::config::DEGREE;
+        use crate::protocol::config_generator::AuxConfig;
+
+        let mut aux = intermediate_aux();
+        match aux.next.as_deref_mut() {
+            Some(AuxConfig::Intermediate(intermediate)) => {
+                assert_eq!(
+                    (intermediate.witness_height, intermediate.projection_height),
+                    (256, 256)
+                );
+                intermediate.projection_ratio = DEGREE / 4;
+            }
+            _ => panic!("expected an intermediate round"),
+        }
+        aux
+    }
+
+    #[test]
+    fn intermediate_round_with_several_blocks_round_trip() {
+        init_common();
+        let honest = Honest::prove(&sumcheck_config(intermediate_blocks_aux()));
+        let mut proof = honest.copy();
+        // Four blocks of two ring elements each on `X^128 + 1`, of three on the trinomial ring.
+        let image = &intermediate(&mut proof).projection_image_ct;
+        let image_len = match crate::common::config::RING_FAMILY {
+            crate::common::config::RingFamily::PowerOfTwo => 2,
+            crate::common::config::RingFamily::Trinomial => 3,
+        };
+        assert_eq!((image.height, image.width), (4 * image_len, 16));
+        // None of the four blocks has a zero image, which any weight would do for.
+        for block in 0..4 {
+            assert!(
+                (0..image_len).any(|t| image[(block * image_len + t, 0)].v.iter().any(|&x| x != 0))
+            );
+        }
+        honest.verify(&proof);
+    }
+
+    /// `Tr(x conj(x)) / N` of an element given by its centred coefficients, its squared canonical
+    /// norm over the degree: `Σ x_i^2`, plus `Σ_{i < N/2} x_i x_{i + N/2}` for the trinomial
+    /// family, where the two halves of an element are coupled.
+    fn canonical_square(x: &[i128]) -> i128 {
+        use crate::common::config::{RingFamily, RING_FAMILY};
+
+        let mut square: i128 = x.iter().map(|v| v * v).sum();
+        if RING_FAMILY == RingFamily::Trinomial {
+            let half = x.len() / 2;
+            square += (0..half).map(|i| x[i] * x[i + half]).sum::<i128>();
+        }
+        square
+    }
+
+    /// The balanced digits of `x` in base `2^base_log`: `x = Σ_j 2^{base_log j} d_j` with every
+    /// digit but the last in `[-2^{base_log - 1}, 2^{base_log - 1})`, the last taking the rest.
+    fn balanced_digits(mut x: i128, base_log: usize, chunks: usize) -> Vec<i128> {
+        let base = 1i128 << base_log;
+        let mut digits = Vec::with_capacity(chunks);
+        for _ in 1..chunks {
+            let digit = (x + base / 2).rem_euclid(base) - base / 2;
+            digits.push(digit);
+            x = (x - digit) / base;
+        }
+        digits.push(x);
+        digits
+    }
+
+    /// What the exact projection-norm claim of a round with a fine projection is defined to be,
+    /// from the image the round commits, split by committed row: for each row,
+    /// `Σ_j 4^{base_log j} Tr(d_j conj(d_j)) / N` over the digit planes `d_j` of its ring
+    /// elements. The image is one row for `X^N + 1`; for the trinomial family the element at
+    /// `(r, col)` is in row `r mod 3`, element `r mod 3` of its block.
+    fn projection_norm_by_row(
+        image: &image_hook::Image,
+        rows: usize,
+        base_log: usize,
+        chunks: usize,
+    ) -> Vec<i128> {
+        use crate::common::config::MOD_Q;
+        use crate::common::ring_arithmetic::Representation;
+
+        let mut by_row = vec![0i128; rows];
+        for col in 0..image.width {
+            for r in 0..image.height {
+                let element = &image[(r, col)];
+                assert_eq!(element.representation, Representation::Coefficients);
+                let digits: Vec<Vec<i128>> = element
+                    .v
+                    .iter()
+                    .map(|&v| {
+                        let centred = if v > MOD_Q / 2 {
+                            v as i128 - MOD_Q as i128
+                        } else {
+                            v as i128
+                        };
+                        balanced_digits(centred, base_log, chunks)
+                    })
+                    .collect();
+                for plane in 0..chunks {
+                    let d: Vec<i128> = digits.iter().map(|digits| digits[plane]).collect();
+                    by_row[r % rows] += canonical_square(&d) << (2 * base_log * plane);
+                }
+            }
+        }
+        by_row
+    }
+
+    /// The rows a sumcheck round commits its fine projection image in at projection height 256:
+    /// one for `X^N + 1`, and one per ring element of a block's image, `ceil(256 / 96) = 3`, for
+    /// the trinomial family.
+    const IMAGE_ROWS: usize = match crate::common::config::RING_FAMILY {
+        crate::common::config::RingFamily::PowerOfTwo => 1,
+        crate::common::config::RingFamily::Trinomial => 3,
+    };
+
+    /// An honest proof of `config`, with the fine projection image its first round committed.
+    fn prove_recording_the_image(config: &SumcheckConfig) -> (Honest, image_hook::Image) {
+        let recorded = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let sink = recorded.clone();
+        let honest = image_hook::with(
+            move |round, image| {
+                if round == image_hook::Round::Sumcheck {
+                    assert!(sink.borrow_mut().replace(image.clone()).is_none());
+                }
+            },
+            || Honest::prove(config),
+        );
+        let image = recorded.borrow_mut().take().expect("a fine projection");
+        (honest, image)
+    }
+
+    /// The exact projection-norm claim of a round with a fine projection is the sum over every
+    /// row the image is committed in, recomputed here from the image and the definition of its
+    /// digits. Each row has a share in it, so a claim over fewer rows is another value.
+    #[test]
+    fn the_exact_projection_norm_claim_covers_every_image_row() {
+        use crate::common::config::MOD_Q;
+        use crate::protocol::config::Projection;
+
+        init_common();
+        let mut aux = three_openings_aux();
+        aux.exact_projection_norm = true;
+        let config = sumcheck_config(aux);
+        let recursion = match &config.projection_recursion {
+            Projection::Fine(fine) => &fine.recursion_constant_term,
+            _ => panic!("expected a fine projection"),
+        };
+        assert_eq!(recursion.placements.len(), IMAGE_ROWS);
+        assert!(std::ptr::eq(
+            config.projection_norm_scope().expect("the claim is on"),
+            recursion
+        ));
+
+        let (honest, image) = prove_recording_the_image(&config);
+        honest.verify(&honest.copy());
+
+        let by_row = projection_norm_by_row(
+            &image,
+            IMAGE_ROWS,
+            recursion.decomposition_base_log,
+            recursion.decomposition_chunks,
+        );
+        assert!(by_row.iter().all(|&share| share > 0), "{by_row:?}");
+        let claim = honest
+            .proof
+            .projection_norm_claim
+            .as_ref()
+            .expect("the round carries the claim")
+            .trace_over_degree();
+        assert_eq!(
+            claim as i128,
+            by_row.iter().sum::<i128>().rem_euclid(MOD_Q as i128),
+            "{by_row:?}"
+        );
+    }
+
+    /// The round trips of this module with the exact projection-norm claim on.
+    #[test]
+    fn exact_projection_norm_round_trips() {
+        for mut aux in [three_openings_aux(), intermediate_aux()] {
+            init_common();
+            aux.exact_projection_norm = true;
+            let config = sumcheck_config(aux);
+            assert!(config.projection_norm_scope().is_some());
+            let honest = Honest::prove(&config);
+            assert!(honest.proof.projection_norm_claim.is_some());
+            honest.verify(&honest.copy());
+        }
+    }
+
+    /// The padding of the image of block `block` of column `col` at projection height 256: the
+    /// positions `256..288` of the block's three ring elements, the last 32 coefficients of the
+    /// third.
+    #[cfg(rokoko_family = "trinomial")]
+    fn image_padding(image: &mut image_hook::Image, block: usize, col: usize) -> &mut [u64] {
+        &mut image[(3 * block + 2, col)].v[256 - 2 * 96..]
+    }
+
+    /// The rounds that send the projection image in the clear refuse one whose padding is not
+    /// zero. The prover here is honest but for the padding, so nothing else in its proof fails:
+    /// the batching weights are zero on the padding, and the transcript absorbs what was sent.
+    #[cfg(rokoko_family = "trinomial")]
+    #[test]
+    fn a_projection_image_sent_with_non_zero_padding_is_refused() {
+        use image_hook::Round;
+
+        /// 3 in every padding coefficient of every block.
+        fn fill(image: &mut image_hook::Image) {
+            for col in 0..image.width {
+                for block in 0..image.height / 3 {
+                    image_padding(image, block, col).fill(3);
+                }
+            }
+        }
+        /// A single coefficient: the last one of the last block of the last column.
+        fn last(image: &mut image_hook::Image) {
+            let (block, col) = (image.height / 3 - 1, image.width - 1);
+            *image_padding(image, block, col).last_mut().unwrap() = 1;
+        }
+        /// The first padding coefficient of the first block of the first column.
+        fn first(image: &mut image_hook::Image) {
+            image_padding(image, 0, 0)[0] = crate::common::config::MOD_Q - 1;
+        }
+
+        let cases: [(_, Round, &str, fn(&mut image_hook::Image)); 6] = [
+            (three_openings_aux(), Round::Simple, "simple", fill),
+            (three_openings_aux(), Round::Simple, "simple", last),
+            (intermediate_aux(), Round::Simple, "simple", first),
+            (
+                intermediate_aux(),
+                Round::Intermediate,
+                "intermediate",
+                fill,
+            ),
+            (
+                intermediate_blocks_aux(),
+                Round::Intermediate,
+                "intermediate",
+                last,
+            ),
+            (
+                intermediate_blocks_aux(),
+                Round::Intermediate,
+                "intermediate",
+                first,
+            ),
+        ];
+        for (aux, round, name, write) in cases {
+            init_common();
+            let config = sumcheck_config(aux);
+            let dishonest = image_hook::with(
+                move |at, image| {
+                    if at == round {
+                        write(image)
+                    }
+                },
+                || Honest::prove(&config),
+            );
+            let refusal = refusal(|| dishonest.verify(&dishonest.copy()));
+            assert_eq!(
+                refusal,
+                format!(
+                    "proof shape: {name} round projection_image_ct has non-zero padding coefficients"
+                )
+            );
+        }
+    }
+
+    /// A sumcheck round commits the projection image and does not send it, and nothing in the
+    /// round constrains the padding of the committed image: a prover that fills it is accepted,
+    /// with or without the exact projection-norm claim. The claim, when on, sums what was
+    /// committed, the padding included.
+    ///
+    /// The prover here writes `-2^14` into the padding, the lowest digit in base `2^15`, so that
+    /// the padding's share of the claim is positive whatever the block holds: `32 * 2^28` per
+    /// block, of which the coupling with the 32 coefficients half an element below, whose digits
+    /// are at most `2^14 - 1`, takes away at most `2^14 * 32 * (2^14 - 1)`.
+    #[cfg(rokoko_family = "trinomial")]
+    #[test]
+    fn a_sumcheck_round_accepts_any_padding_in_the_image_it_commits() {
+        use crate::common::config::MOD_Q;
+        use crate::protocol::config::Projection;
+        use image_hook::Round;
+
+        for exact_projection_norm in [false, true] {
+            init_common();
+            let mut aux = three_openings_aux();
+            aux.exact_projection_norm = exact_projection_norm;
+            let config = sumcheck_config(aux);
+
+            let committed = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let sink = committed.clone();
+            let dishonest = image_hook::with(
+                move |round, image| {
+                    if round == Round::Sumcheck {
+                        for col in 0..image.width {
+                            for block in 0..image.height / 3 {
+                                image_padding(image, block, col).fill(MOD_Q - (1 << 14));
+                            }
+                        }
+                        assert!(sink.borrow_mut().replace(image.clone()).is_none());
+                    }
+                },
+                || Honest::prove(&config),
+            );
+            let mut image = committed.borrow_mut().take().expect("a fine projection");
+            dishonest.verify(&dishonest.copy());
+
+            let Some(claim) = dishonest.proof.projection_norm_claim.as_ref() else {
+                assert!(!exact_projection_norm);
+                continue;
+            };
+            let recursion = match &config.projection_recursion {
+                Projection::Fine(fine) => &fine.recursion_constant_term,
+                _ => panic!("expected a fine projection"),
+            };
+            let (base_log, chunks) = (
+                recursion.decomposition_base_log,
+                recursion.decomposition_chunks,
+            );
+            assert_eq!(base_log, 15);
+            let with_padding: i128 = projection_norm_by_row(&image, 3, base_log, chunks)
+                .iter()
+                .sum();
+            assert_eq!(
+                claim.trace_over_degree() as i128,
+                with_padding.rem_euclid(MOD_Q as i128)
+            );
+            for col in 0..image.width {
+                for block in 0..image.height / 3 {
+                    image_padding(&mut image, block, col).fill(0);
+                }
+            }
+            let zero_padded: i128 = projection_norm_by_row(&image, 3, base_log, chunks)
+                .iter()
+                .sum();
+            assert!(with_padding > zero_padded);
+        }
+    }
+
+    /// The columns of a fine projection's matrix fill whole ring elements. At height 256 and
+    /// degree 96 that takes a ratio that is a multiple of 3: a config with the ratio 32 of the
+    /// power-of-two rings is refused when it is generated.
+    #[cfg(rokoko_family = "trinomial")]
+    #[test]
+    fn a_fine_projection_ratio_off_a_multiple_of_3_is_refused() {
+        for ratio in [32, 47, 49] {
+            let mut aux = three_openings_aux();
+            aux.projection_ratio = ratio;
+            let refusal = refusal(|| drop(aux.generate_config()));
+            assert!(
+                refusal.starts_with("the columns of the projection matrix must fill whole"),
+                "ratio {ratio}: {refusal}"
+            );
+        }
+        let mut aux = three_openings_aux();
+        aux.projection_ratio = 48;
+        drop(aux.generate_config());
+    }
+
     /// A round whose folded witness is decomposed into three digit planes: the component is two
     /// dyadic blocks and the recomposition is a weighted sum over the planes.
     #[test]
@@ -1032,7 +1424,7 @@ mod tests {
             exact_projection_norm: false,
             witness_height: 512,
             witness_width: 16,
-            projection_ratio: 32,
+            projection_ratio: FINE_RATIO,
             projection_height: 256,
             basic_commitment_rank: 3,
             nof_openings: 1,

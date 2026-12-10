@@ -1,7 +1,7 @@
 use crate::{
     common::{
         arithmetic::{pow_mod, ONE, ONE_FE},
-        config::{DEGREE, NOF_BATCHES},
+        config::{RingFamily, DEGREE, NOF_BATCHES, RING_FAMILY},
         ring_arithmetic::{FieldExtension, Representation, RingElement},
         structured_row::StructuredRow,
     },
@@ -10,6 +10,7 @@ use crate::{
         config::{Config, Projection, SumcheckConfig},
         crs::VerifierCRS,
         intermediate_sumchecks::builder_verifier::init_intermediate_verifier,
+        project_fine::{fine_block_len, fine_image_rows},
         sumcheck_utils::{
             combiner::CombinerEvaluation,
             common::EvaluationSumcheckData,
@@ -751,14 +752,37 @@ pub fn init_verifier(crs: &VerifierCRS, config: &SumcheckConfig) -> VerifierSumc
                     rhs_fold_challenge_evaluation.clone(),
                 )) as ElephantCell<EvalData>;
 
-            let projection_constant_terms_embedded = recomposition_evaluation(
-                proj_config.recursion_constant_term.placement(),
-                proj_config.recursion_constant_term.decomposition_chunks,
-                proj_config.recursion_constant_term.decomposition_base_log,
-                total_vars,
-                1,
-                0,
+            // The image, one recomposition per row it is committed in (see the prover's
+            // builder).
+            //
+            // The verifier of a sumcheck round holds this commitment and never the image, and no
+            // relation of the round forces the padding of a block's image (for the trinomial
+            // family, the coefficients past the projection height in the last row) to zero: the
+            // consistency relation below weighs it by zero through `e_t`, and nothing else
+            // singles it out. Unlike the rounds that send the image in the clear, this one
+            // accepts any padding. A bound on the norm of the image drawn from this round has to
+            // hold for an arbitrary padding, and the norm claims are of that kind: they sum
+            // every committed coefficient, the padding's included.
+            let image_recursion = &proj_config.recursion_constant_term;
+            assert_eq!(
+                image_recursion.placements.len(),
+                fine_image_rows(config.projection_height),
+                "the fine projection image is committed in fine_image_rows rows"
             );
+            let projection_constant_terms_embedded: Vec<RecompositionEvaluation> = image_recursion
+                .placements
+                .iter()
+                .map(|placement| {
+                    recomposition_evaluation(
+                        placement,
+                        image_recursion.decomposition_chunks,
+                        image_recursion.decomposition_base_log,
+                        total_vars,
+                        1,
+                        0,
+                    )
+                })
+                .collect();
 
             let lhs_scalar_consistency_evaluation_field = ElephantCell::new(
                 BasicEvaluationLinearSumcheck::<FieldExtension>::new_with_prefixed_sufixed_data(
@@ -790,7 +814,10 @@ pub fn init_verifier(crs: &VerifierCRS, config: &SumcheckConfig) -> VerifierSumc
             let contexts: [FineProjVerifierContext; NOF_BATCHES] = std::array::from_fn(|i| {
                 // Split coefficients into block indices (elder vars) and within-block (LS vars)
                 let height = config.projection_height;
-                let inner_width = config.projection_ratio * height / DEGREE;
+                let inner_width = match RING_FAMILY {
+                    RingFamily::PowerOfTwo => config.projection_ratio * height / DEGREE,
+                    RingFamily::Trinomial => fine_block_len(config.projection_ratio, height),
+                };
                 let blocks = config.witness_height / inner_width;
                 let lhs_flatter_0_evaluation_field = ElephantCell::new(
                     StructuredRowEvaluationLinearSumcheck::<FieldExtension>::new_with_prefixed_sufixed_data(
@@ -844,9 +871,14 @@ pub fn init_verifier(crs: &VerifierCRS, config: &SumcheckConfig) -> VerifierSumc
                     )) as ElephantCell<EvalData>),
                 ));
 
-                // c_2 \otimes c_0 \otimes e_0
-                let rhs_flatter_len =
-                    config.witness_width * blocks * config.projection_height / DEGREE;
+                // One row of the image: c_2 \otimes c_0 \otimes e_0 for `X^N + 1`, c_2 \otimes c_0
+                // for the trinomial family.
+                let rhs_flatter_len = match RING_FAMILY {
+                    RingFamily::PowerOfTwo => {
+                        config.witness_width * blocks * config.projection_height / DEGREE
+                    }
+                    RingFamily::Trinomial => config.witness_width * blocks,
+                };
 
                 let rhs_consistency_flatter_evaluation_field = ElephantCell::new(
                     StructuredRowEvaluationLinearSumcheck::<FieldExtension>::new_with_prefixed_sufixed_data(
@@ -861,22 +893,35 @@ pub fn init_verifier(crs: &VerifierCRS, config: &SumcheckConfig) -> VerifierSumc
                         rhs_consistency_flatter_evaluation_field.clone(),
                     ));
 
-                let rhs_scalar_consistency_evaluation = ElephantCell::new(
-                    BasicEvaluationLinearSumcheck::<RingElement>::new_with_prefixed_sufixed_data(
-                        1, total_vars, 0,
-                    ),
-                );
+                let rhs_scalar_consistency_evaluations: Vec<
+                    ElephantCell<BasicEvaluationLinearSumcheck<RingElement>>,
+                > = projection_constant_terms_embedded
+                    .iter()
+                    .map(|_| {
+                        ElephantCell::new(
+                            BasicEvaluationLinearSumcheck::<RingElement>::new_with_prefixed_sufixed_data(
+                                1, total_vars, 0,
+                            ),
+                        )
+                    })
+                    .collect();
 
-                let rhs = ElephantCell::new(ProductSumcheckEvaluation::new(
-                    rhs_scalar_consistency_evaluation.clone(),
-                    projection_constant_terms_embedded.times(ElephantCell::new(
-                        ProductSumcheckEvaluation::new(
-                            rhs_consistency_flatter_evaluation.clone(),
-                            witness.clone(),
-                        ),
-                    )
-                        as ElephantCell<EvalData>),
-                ));
+                let rhs = sum_of_evaluations(
+                    projection_constant_terms_embedded
+                        .iter()
+                        .zip(&rhs_scalar_consistency_evaluations)
+                        .map(|(image_row, scalar)| {
+                            ElephantCell::new(ProductSumcheckEvaluation::new(
+                                scalar.clone(),
+                                image_row.times(ElephantCell::new(ProductSumcheckEvaluation::new(
+                                    rhs_consistency_flatter_evaluation.clone(),
+                                    witness.clone(),
+                                ))
+                                    as ElephantCell<EvalData>),
+                            )) as ElephantCell<EvalData>
+                        })
+                        .collect(),
+                );
 
                 let output_consistency = ElephantCell::new(DiffSumcheckEvaluation::new(lhs, rhs));
 
@@ -889,7 +934,7 @@ pub fn init_verifier(crs: &VerifierCRS, config: &SumcheckConfig) -> VerifierSumc
                     lhs_consistency_flatter_evaluation,
                     rhs_consistency_flatter_evaluation_field,
                     rhs_consistency_flatter_evaluation,
-                    rhs_scalar_consistency_evaluation,
+                    rhs_scalar_consistency_evaluations,
                     output_2: output_consistency,
                 }
             });
@@ -1004,17 +1049,27 @@ pub fn init_verifier(crs: &VerifierCRS, config: &SumcheckConfig) -> VerifierSumc
     ));
 
     let output_3 = config.projection_norm_scope().map(|recursion| {
-        let squared_projection = recomposition_evaluation(
-            recursion.placement(),
-            recursion.decomposition_chunks,
-            2 * recursion.decomposition_base_log,
-            total_vars,
-            1,
-            0,
+        // Summed over the rows the image is committed in, as on the prover side.
+        let squared_projection = sum_of_evaluations(
+            recursion
+                .placements
+                .iter()
+                .map(|placement| {
+                    recomposition_evaluation(
+                        placement,
+                        recursion.decomposition_chunks,
+                        2 * recursion.decomposition_base_log,
+                        total_vars,
+                        1,
+                        0,
+                    )
+                    .factor()
+                })
+                .collect(),
         );
 
         ElephantCell::new(ProductSumcheckEvaluation::new(
-            squared_projection.factor(),
+            squared_projection,
             output.clone(),
         ))
     });
