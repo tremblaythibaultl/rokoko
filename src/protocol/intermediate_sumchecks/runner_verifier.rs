@@ -3,7 +3,7 @@ use crate::{
         arithmetic::field_to_ring_element,
         config::{NOF_BATCHES, NUM_SLOTS},
         hash::HashWrapper,
-        norms::assert_norm_bounded,
+        norms::assert_exact_norm_bounded,
         ring_arithmetic::{FieldExtension, Representation, RingElement},
         structured_row::StructuredRow,
         sumcheck_element::SumcheckElement,
@@ -73,11 +73,12 @@ pub fn intermediate_sumcheck_verifier(
     hash_wrapper.sample_ring_element_vec_into(&mut combination);
 
     // `Tr/phi` of `<w, conj w>`, the squared canonical norm of `w` over the degree: the constant
-    // term for `X^N + 1`, and what bounds the norm in either family.
+    // term for `X^N + 1`, and what bounds the norm in either family. The config bound is on the
+    // coefficient norm of `w`, so the trinomial family holds `Tr/phi` to `(fhat / phi) bound^2`.
     let norm_ct = proof.norm_claim.trace_over_degree();
-    assert_norm_bounded(
+    assert_exact_norm_bounded(
         "norm claim via inner-product (intermediate)",
-        (norm_ct as f64).sqrt(),
+        norm_ct,
         config.norm_bound,
     );
 

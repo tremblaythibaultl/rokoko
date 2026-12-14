@@ -10,7 +10,6 @@ use crate::{
         estimator::{estimate_rsis_security, RSISParameters},
         norms,
         ring_arithmetic::{Representation, RingElement},
-        short_challenge::T_OP_NORM_BOUND,
     },
     protocol::{
         commitment::{RecursionConfig, RecursiveCommitmentWithAux},
@@ -111,12 +110,14 @@ fn check_recursive_commitment(
     let ell_inf_norm = norms::inf_norm(&rc.committed_data);
     let ell_2_norm = norms::l2_norm(&rc.committed_data);
 
+    // The data under this commitment is bounded by a norm claim of the round, read through the
+    // trace: `extracted_norm_bound` is what such a claim leaves of a coefficient norm.
     let current_extracted_norm = 2.0
         * NORM_MARGIN
-        * match config.next {
+        * norms::extracted_norm_bound(match config.next {
             Some(_) => extracted_norm,
             None => extracted_norm_most_inner,
-        };
+        });
 
     let hardness = estimate_rsis_security(&RSISParameters {
         m: rc.committed_data.len() as u64,
@@ -273,7 +274,14 @@ pub fn check_sumcheck_round(
         );
 
 
-    let extracted_witness_bound = recomposed_witness_bound * T_OP_NORM_BOUND * EXTRACTION_SLACK;
+    // The folded witness is bounded through a norm claim (`extracted_norm_bound`). The expansion
+    // factor is that of one challenge, and a difference of two challenges stretches a coefficient
+    // norm by up to twice it. `EXTRACTION_SLACK` counts single challenges, not differences: the
+    // six products of one opening and one challenge left in `(v - v')(c - c') - (v - v'')(c - c'')`
+    // once the `v c` terms cancel, each within the expansion factor times the bound on an opening.
+    let extracted_witness_bound = norms::extracted_norm_bound(recomposed_witness_bound)
+        * norms::expansion_factor()
+        * EXTRACTION_SLACK;
 
     // Without the round's own projection claim the image is only covered by a containing
     // aggregate: the decomposed projection image is the outermost block of its own recursion and
@@ -333,7 +341,15 @@ pub fn check_sumcheck_round(
         },
     };
 
-    let argued_witness_bound = recomposed_projection_bound / JL_ALPHA_RP;
+    // The projection lemma is in the coefficient norm on both sides: of the image, which a
+    // sumcheck round bounds through a norm claim (`extracted_norm_bound`, whatever the padding of
+    // the committed image), and of the witness. On the trinomial family with the exact projection
+    // claim on, this line is not reached yet: `weighted_plane_norm` above asks its level for a
+    // single placement (`RecursionConfig::placement`), and the fine image of that family is
+    // committed in three rows (proposal, section 2.3 item 2), so it panics first. Handling the
+    // multi-row image here belongs to the instantiation (proposal, section 5, item 6).
+    let argued_witness_bound =
+        norms::extracted_norm_bound(recomposed_projection_bound) / JL_ALPHA_RP;
 
     let worse_bound = if extracted_witness_bound > argued_witness_bound {
         println!(
@@ -358,16 +374,19 @@ pub fn check_sumcheck_round(
         }
         _ => {
             let bound = argued_witness_bound * argued_witness_bound * NORM_MARGIN * NORM_MARGIN;
+            // The no-wrap condition of the exact norm check, `(fhat / phi) r' beta'^2 <= q / 2`.
             assert!(
-                  bound < (MOD_Q as f64 / 2f64),
-                "Witness bound too large for inner-product norm extraction! {} * {}^2 * {} = {} >= {} / 2 = {}, ratio: {}",
-                argued_witness_bound,
+                norms::exact_norm_does_not_wrap(bound),
+                "Witness bound too large for inner-product norm extraction! {}^2 * {}^2 = {}, and {} * {} = {} is past {} / 2 = {}, ratio: {}",
                 argued_witness_bound,
                 NORM_MARGIN,
                 bound,
+                norms::TRACE_NORM_FACTOR,
+                bound,
+                norms::TRACE_NORM_FACTOR * bound,
                 MOD_Q,
                 MOD_Q as f64 / 2f64,
-                bound / (MOD_Q as f64 / 2f64)
+                norms::TRACE_NORM_FACTOR * bound / (MOD_Q as f64 / 2f64)
             );
         }
     }
@@ -468,7 +487,10 @@ pub fn check_simple_round(
 
     let projection_l2_norm = norms::l2_norm_coeffs(projection_image_ct_data);
 
-    let extracted_witness_bound = folded_witness_l2_norm * T_OP_NORM_BOUND * EXTRACTION_SLACK * NORM_MARGIN;
+    // The last round sends the folded witness and the projection image, and the verifier measures
+    // their coefficient norms: only the expansion factor of the challenges depends on the ring.
+    let extracted_witness_bound =
+        folded_witness_l2_norm * norms::expansion_factor() * EXTRACTION_SLACK * NORM_MARGIN;
 
     let argued_witness_bound = projection_l2_norm / JL_ALPHA_RP;
     let worse_bound = if extracted_witness_bound > argued_witness_bound {

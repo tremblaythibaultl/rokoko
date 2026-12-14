@@ -24,6 +24,16 @@ impl Instantiation {
     }
 }
 
+/// Sets the norm bounds of a chain from one row per round, each entry times `NORM_MARGIN`.
+///
+/// Each bound `B` set here is a bound on a coefficient norm. Where it bounds a norm claim, the
+/// verifier holds the trace readout of the claim to `Tr / phi <= (fhat / phi) B^2`: `B^2` for
+/// `X^N + 1` and `1.5 B^2` for the trinomial family (proposal, section 2.3 item 3;
+/// `norms::exact_norm_bound`). The folded witness and the projection images sent in the clear are
+/// held to `B` as they are. The rows come from the `calibration` feature, which records the
+/// readout `sqrt(Tr / phi)` of a claim: that is the coefficient norm on the power-of-two rings, and
+/// not on the trinomial family, where what calibration should record is decided with its
+/// calibration (proposal, section 5, item 6).
 pub fn assign_norm_bounds(config: &mut Config, bounds: &[[f64; 3]]) {
     fn rec(config: &mut Config, bounds: &[[f64; 3]], i: &mut usize) {
         match config {

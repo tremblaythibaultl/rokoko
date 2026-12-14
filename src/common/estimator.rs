@@ -83,6 +83,14 @@ pub struct SISLatticeEstimate {
     pub log2_repetitions: f64,
 }
 
+/// Module SIS over the ring of the spec, estimated as plain SIS over `Z_q` on the coefficients:
+/// a rank-`n` commitment to `m` ring elements is `n * DEGREE` equations in `m * DEGREE` unknowns
+/// modulo `MOD_Q`, and `length_bound` is on the Euclidean norm of the coefficient vector.
+///
+/// This holds for either ring family. For the trinomial family the instance is
+/// `n = rank * 96`, `q = 2^64 - 2^32 + 1`: the key and the witness enter by their coefficients
+/// in the power basis, so the bound to pass is a coefficient norm, with the slack of
+/// `norms::extracted_norm_bound` where it comes out of a norm claim.
 pub fn estimate_rsis_security(params: &RSISParameters) -> Result<EstimatorResult, io::Error> {
     let m_sis = params.m * DEGREE as u64;
     let n_sis = params.n * DEGREE as u64;
@@ -1258,6 +1266,146 @@ mod tests {
             let err = estimate_sis_lattice_infinity(&params, &options).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
+    }
+
+    /// The Goldilocks prime `2^64 - 2^32 + 1`, past `2^63`.
+    const GOLDILOCKS_P: u64 = 18446744069414584321;
+
+    /// `(rank, m, length bound, log2 rop)` of `SIS.lattice(SIS.Parameters(n = 96 * rank,
+    /// q = 2^64 - 2^32 + 1, length_bound, m = 96 * m, norm = 2))`, from the lattice estimator
+    /// at commit 66771ec: module SIS of rank `rank` over `m` elements of the ring of degree 96
+    /// over the Goldilocks prime, as plain SIS on the coefficients.
+    const GOLDILOCKS_L2_REFERENCE: [(u64, u64, u64, f64); 7] = [
+        (11, 1 << 13, 1 << 36, 176.81635484492276),
+        (11, 1 << 13, 1 << 40, 139.44825133567326),
+        (13, 1 << 15, 1 << 40, 168.58000709752744),
+        (8, 1 << 10, 1 << 32, 160.6434270687495),
+        (1, 1 << 8, 1 << 20, 48.61983850247317),
+        (2, 1 << 6, 1 << 28, 50.29680438009305),
+        (11, 1 << 13, 1 << 62, 57.490342084547706),
+    ];
+
+    /// The Euclidean estimate at a modulus past `2^63` and at ranks that are multiples of 96.
+    #[test]
+    fn l2_at_the_goldilocks_prime_matches_the_lattice_estimator() {
+        for (rank, m, length_bound, log2_rop) in GOLDILOCKS_L2_REFERENCE {
+            check(
+                SISParameters {
+                    n: 96 * rank,
+                    m: 96 * m,
+                    q: GOLDILOCKS_P,
+                    length_bound,
+                    norm: Norm::L2,
+                },
+                log2_rop,
+            );
+        }
+    }
+
+    /// Under the Goldilocks ring spec, module SIS is plain SIS with `n = rank * 96` and `q = p`
+    /// (proposal, section 2.7): the estimate of a commitment is the reference value of that
+    /// instance, rounded up. With the degree or the modulus of another ring it is tens of bits
+    /// away (247 and 134 bits for the first row at degree 128 and at `q = 2^50 - 2687`).
+    #[cfg(rokoko_family = "trinomial")]
+    #[test]
+    fn module_sis_over_the_goldilocks_ring_is_plain_sis_with_96_rows_per_rank_modulo_p() {
+        assert_eq!((DEGREE, MOD_Q), (96, GOLDILOCKS_P));
+        for (rank, m, length_bound, log2_rop) in GOLDILOCKS_L2_REFERENCE {
+            let estimate = estimate_rsis_security(&RSISParameters {
+                n: rank,
+                m,
+                length_bound,
+            })
+            .unwrap();
+            assert_eq!(estimate.secpar, log2_rop.ceil(), "rank {rank}, m {m}");
+        }
+    }
+
+    /// The moduli of the degree-128 ring specs: d2 (`rings/default.toml`, `2^50 - 2687`) and d4
+    /// (`rings/n128_d4.toml`, `2^50 - 447`).
+    const D2_Q: u64 = 1125899906839937;
+    const D4_Q: u64 = 1125899906842177;
+
+    /// `(rank, m, length bound, log2 rop)` of `SIS.lattice(SIS.Parameters(n = 128 * rank, q,
+    /// length_bound, m = 128 * m, norm = 2))`, from the lattice estimator at commit 66771ec, with
+    /// `q` the modulus of d2 or of d4: the estimator gives the same values, to the last digit, for
+    /// both. Module SIS of rank `rank` over `m` elements of either ring, as plain SIS on the
+    /// coefficients.
+    const DEGREE_128_L2_REFERENCE: [(u64, u64, u64, f64); 7] = [
+        (11, 1 << 13, 1 << 36, 185.5068466687958),
+        (11, 1 << 13, 1 << 40, 146.1663699008913),
+        (13, 1 << 15, 1 << 40, 176.43023666329833),
+        (8, 1 << 10, 1 << 32, 168.48742046692573),
+        (1, 1 << 8, 1 << 20, 50.62584609985534),
+        (2, 1 << 6, 1 << 28, 52.30026510184637),
+        (11, 1 << 13, 1 << 48, 98.60088321760936),
+    ];
+
+    /// The Euclidean estimate at the moduli of d2 and d4 and at ranks that are multiples of 128.
+    #[test]
+    fn l2_at_the_d2_and_d4_moduli_matches_the_lattice_estimator() {
+        for q in [D2_Q, D4_Q] {
+            for (rank, m, length_bound, log2_rop) in DEGREE_128_L2_REFERENCE {
+                check(
+                    SISParameters {
+                        n: 128 * rank,
+                        m: 128 * m,
+                        q,
+                        length_bound,
+                        norm: Norm::L2,
+                    },
+                    log2_rop,
+                );
+            }
+        }
+    }
+
+    /// Under the d2 and d4 ring specs, module SIS is plain SIS in the Euclidean norm with
+    /// `n = rank * 128`, `m * 128` columns and the modulus of the spec: the estimate of a
+    /// commitment is the lattice estimator's value for that instance, rounded up.
+    #[cfg(any(rokoko_ring = "default", rokoko_ring = "n128_d4"))]
+    #[test]
+    fn module_sis_over_the_d2_and_d4_rings_matches_the_lattice_estimator() {
+        assert_eq!(DEGREE, 128);
+        assert!(MOD_Q == D2_Q || MOD_Q == D4_Q, "{MOD_Q}");
+        for (rank, m, length_bound, log2_rop) in DEGREE_128_L2_REFERENCE {
+            let estimate = estimate_rsis_security(&RSISParameters {
+                n: rank,
+                m,
+                length_bound,
+            })
+            .unwrap();
+            assert_eq!(
+                estimate.secpar,
+                log2_rop.ceil(),
+                "rank {rank}, m {m}, bound {length_bound}"
+            );
+        }
+    }
+
+    /// A length bound from half the modulus on is refused, at a modulus past `2^63` as below it:
+    /// `(p - 1) / 2 = 2^63 - 2^31` is refused, and so is the largest `u64`, which is what a bound
+    /// too large for the type saturates to. One below `(p - 1) / 2` is estimated.
+    #[test]
+    fn a_bound_from_half_the_goldilocks_prime_on_is_trivial() {
+        let half = (GOLDILOCKS_P - 1) / 2;
+        assert_eq!(half, (1 << 63) - (1 << 31));
+        let at = |length_bound, norm| {
+            estimate_sis_security(&SISParameters {
+                n: 11 * 96,
+                m: 96 << 13,
+                q: GOLDILOCKS_P,
+                length_bound,
+                norm,
+            })
+        };
+        for length_bound in [half, 1 << 63, u64::MAX] {
+            for norm in [Norm::L2, Norm::Infinity] {
+                let err = at(length_bound, norm).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+        assert!(at(half - 1, Norm::L2).is_ok());
     }
 
     // Public entry point sanity check.

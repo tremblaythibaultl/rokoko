@@ -3,7 +3,7 @@ use crate::{
         arithmetic::field_to_ring_element,
         config::{NOF_BATCHES, NUM_SLOTS},
         hash::HashWrapper,
-        norms::assert_norm_bounded,
+        norms::assert_exact_norm_bounded,
         projection_matrix::ProjectionMatrix,
         ring_arithmetic::{FieldExtension, Representation, RingElement},
         structured_row::StructuredRow,
@@ -285,26 +285,28 @@ pub fn sumcheck_verifier(
     }
 
     // The norm claims below are `<w, conj w>`, whose `Tr/phi` is the squared canonical norm of `w`
-    // over the degree (the constant term for `X^N + 1`).
+    // over the degree (the constant term for `X^N + 1`). The config bounds are on the coefficient
+    // norm of `w`, which the canonical one exceeds by up to `sqrt(fhat / phi)` for the trinomial
+    // family: `assert_exact_norm_bounded` holds `Tr/phi` to `(fhat / phi) bound^2`.
     let norm_ct = round_proof.norm_claim.trace_over_degree();
-    assert_norm_bounded(
-        "norm claim via inner-product",
-        (norm_ct as f64).sqrt(),
-        config.norm_bound,
-    );
+    assert_exact_norm_bounded("norm claim via inner-product", norm_ct, config.norm_bound);
 
     let most_inner_norm_ct = round_proof.most_inner_norm_claim.trace_over_degree();
-    assert_norm_bounded(
+    assert_exact_norm_bounded(
         "most inner norm claim via inner-product",
-        (most_inner_norm_ct as f64).sqrt(),
+        most_inner_norm_ct,
         config.most_inner_norm_bound,
     );
 
+    // The claim sums every coefficient of the committed image, the padding of the trinomial
+    // family's last element included, which a sumcheck round leaves to the prover. The bound it
+    // yields on the rows of the projection holds whatever the padding is: see
+    // `extracted_norm_bound`.
     if let Some(projection_norm_claim) = projection_norm_claim {
         let projection_norm_ct = projection_norm_claim.trace_over_degree();
-        assert_norm_bounded(
+        assert_exact_norm_bounded(
             "projection image norm claim via inner-product",
-            (projection_norm_ct as f64).sqrt(),
+            projection_norm_ct,
             config.projection_norm_bound,
         );
     }

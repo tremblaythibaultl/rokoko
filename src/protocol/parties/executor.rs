@@ -1239,6 +1239,128 @@ mod tests {
         }
     }
 
+    fn intermediate_config(
+        config: &mut SumcheckConfig,
+    ) -> &mut crate::protocol::config::IntermediateConfig {
+        match config.next.as_deref_mut() {
+            Some(Config::Intermediate(intermediate)) => intermediate,
+            _ => panic!("expected an intermediate round"),
+        }
+    }
+
+    fn simple_config(config: &mut SumcheckConfig) -> &mut crate::protocol::config::SimpleConfig {
+        match intermediate_config(config).next.as_deref_mut() {
+            Some(Config::Simple(simple)) => simple,
+            _ => panic!("expected a simple round after the intermediate one"),
+        }
+    }
+
+    /// Every norm check of the verifier against the value it reads, over a chain of a sumcheck, an
+    /// intermediate and a simple round.
+    ///
+    /// A norm claim `<w, conj(w)>` is held to `Tr / phi <= (fhat / phi) B^2` for its config bound
+    /// `B`, where `fhat / phi` is 1 for `X^N + 1` and `144 / 96` for conductor 288 (proposal,
+    /// section 2.3 item 3). So with `Tr / phi = t` in an honest proof, the round verifies under a
+    /// `B` just above `sqrt(t / (fhat / phi))` and is refused under one just below. This holds for
+    /// the three claims of a sumcheck round and for the claim of an intermediate round.
+    ///
+    /// The folded witness and the projection images that the last two rounds send are measured
+    /// in the coefficient norm and held to their config bounds as they are, on every ring
+    /// (section 2.3 item 1): the round verifies under a bound just above the norm of what was
+    /// sent, and is refused just below.
+    #[test]
+    fn each_norm_check_is_held_to_its_config_bound() {
+        use crate::common::config::{RingFamily, MOD_Q, RING_FAMILY};
+        use crate::common::norms::NORMS_ENFORCED;
+
+        let fhat_over_phi = match RING_FAMILY {
+            RingFamily::PowerOfTwo => 1.0,
+            RingFamily::Trinomial => 144.0 / 96.0,
+        };
+        /// The Euclidean norm of the centred coefficients of `elements`.
+        fn coefficient_norm(elements: &[RingElement]) -> f64 {
+            let squares: u128 = elements
+                .iter()
+                .flat_map(|element| element.v.iter())
+                .map(|&v| {
+                    let centred = if v > MOD_Q / 2 { MOD_Q - v } else { v } as u128;
+                    centred * centred
+                })
+                .sum();
+            (squares as f64).sqrt()
+        }
+        let trace_bound =
+            |claim: &RingElement| (claim.trace_over_degree() as f64 / fhat_over_phi).sqrt();
+
+        init_common();
+        let mut aux = intermediate_aux();
+        aux.exact_projection_norm = true;
+        let mut honest = Honest::prove(&sumcheck_config(aux));
+        let mut proof = honest.copy();
+
+        let mut folded_witness = simple(&mut proof).folded_witness.data.clone();
+        for element in folded_witness.iter_mut() {
+            element.from_incomplete_ntt_to_strided_coefficients();
+        }
+        let checks: [(&str, f64, fn(&mut SumcheckConfig, f64)); 7] = [
+            (
+                "norm claim via inner-product",
+                trace_bound(&proof.norm_claim),
+                |config, bound| config.norm_bound = bound,
+            ),
+            (
+                "most inner norm claim via inner-product",
+                trace_bound(&proof.most_inner_norm_claim),
+                |config, bound| config.most_inner_norm_bound = bound,
+            ),
+            (
+                "projection image norm claim via inner-product",
+                trace_bound(
+                    proof
+                        .projection_norm_claim
+                        .as_ref()
+                        .expect("the claim is on"),
+                ),
+                |config, bound| config.projection_norm_bound = bound,
+            ),
+            (
+                "norm claim via inner-product (intermediate)",
+                trace_bound(&intermediate(&mut proof).norm_claim),
+                |config, bound| intermediate_config(config).norm_bound = bound,
+            ),
+            (
+                "projection image in intermediate verifier",
+                coefficient_norm(&intermediate(&mut proof).projection_image_ct.data),
+                |config, bound| intermediate_config(config).projection_norm_bound = bound,
+            ),
+            (
+                "folded witness in simple verifier",
+                coefficient_norm(&folded_witness),
+                |config, bound| simple_config(config).witness_norm_bound = bound,
+            ),
+            (
+                "projection image in simple verifier",
+                coefficient_norm(&simple(&mut proof).projection_image_ct.data),
+                |config, bound| simple_config(config).projection_norm_bound = bound,
+            ),
+        ];
+        for (label, tight, set) in checks {
+            assert!(tight > 0.0 && tight.is_finite(), "{label}: {tight}");
+            set(&mut honest.config, tight * (1.0 + 1e-9));
+            honest.verify(&proof);
+
+            set(&mut honest.config, tight * (1.0 - 1e-9));
+            if NORMS_ENFORCED {
+                let refusal = refusal(|| honest.verify(&proof));
+                assert!(
+                    refusal.starts_with(&format!("L2 norm of {label} = ")),
+                    "{label}: {refusal}"
+                );
+            }
+            set(&mut honest.config, f64::INFINITY);
+        }
+    }
+
     /// The padding of the image of block `block` of column `col` at projection height 256: the
     /// positions `256..288` of the block's three ring elements, the last 32 coefficients of the
     /// third.

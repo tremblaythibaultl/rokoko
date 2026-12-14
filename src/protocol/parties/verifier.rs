@@ -482,6 +482,10 @@ pub fn verifier_round_intermediate(
     let folded_batched_projection_claims =
         fold_matrix_claims(&round_proof.batched_projection_image, &folding_challenges);
 
+    // The image is `J cf(W)`, sent in the clear: its norm is the coefficient norm of its centred
+    // residues on every ring, measured as it is and held to the config bound with no factor. The
+    // trinomial family's padding is zero here (`expect_zero_image_padding`), so the sum is over the
+    // rows of the projection.
     let l2_norm_proj = l2_norm_coeffs(&round_proof.projection_image_ct.data);
     assert_norm_bounded(
         "projection image in intermediate verifier",
@@ -821,6 +825,8 @@ pub fn verifier_round_simple(
         w.from_incomplete_ntt_to_strided_coefficients();
     }
 
+    // Both are sent in the clear and measured in the coefficient norm, on every ring: the config
+    // bounds apply as they are, unlike those of a norm claim read through the trace.
     let l2_norm_witness = l2_norm_coeffs(&witness_strided);
     let l2_norm_proj = l2_norm_coeffs(&round_proof.projection_image_ct.data);
 

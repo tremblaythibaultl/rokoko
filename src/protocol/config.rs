@@ -72,10 +72,16 @@ pub struct SumcheckConfig {
     pub basic_commitment_rank: usize,
     pub composed_witness_length: usize,
 
+    /// Bounds on the coefficient norm of what the round's norm claims cover: the composed
+    /// witness and the most inner commitments. The verifier reads a claim through the trace and
+    /// holds it to `norms::exact_norm_bound` of its bound; what an accepted claim leaves of the
+    /// coefficient norm is `norms::extracted_norm_bound`. Both are the bound itself on the
+    /// power-of-two rings.
     pub norm_bound: f64,
     pub most_inner_norm_bound: f64,
     /// Bounds the projection recursion's level-0 block, claimed exactly when
-    /// `exact_projection_norm` is set; `INFINITY` until it is calibrated.
+    /// `exact_projection_norm` is set; `INFINITY` until it is calibrated. A coefficient-norm
+    /// bound checked through the trace, like the two above.
     pub projection_norm_bound: f64,
 
     /// Adds a norm claim scoped to the projection recursion's level-0 placements, so the audit
@@ -134,7 +140,11 @@ pub struct IntermediateConfig {
     pub witness_decomposition_base_log: usize,
     pub witness_decomposition_chunks: usize,
 
+    /// Bounds the coefficient norm of the round's composed witness, checked through the trace of
+    /// its norm claim (see `SumcheckConfig::norm_bound`).
     pub norm_bound: f64,
+    /// Bounds the coefficient norm of the projection image the round sends, which the verifier
+    /// measures directly.
     pub projection_norm_bound: f64,
 
     pub next: Option<Box<Config>>,
@@ -168,6 +178,8 @@ pub struct SimpleConfig {
     pub projection_ratio: usize,  // shall be likely the witness_height
     pub projection_height: usize, // likely 256 unless for testing
     pub basic_commitment_rank: usize,
+    /// Bounds on the coefficient norms of the folded witness and of the projection image the
+    /// round sends, which the verifier measures directly.
     pub witness_norm_bound: f64,
     pub projection_norm_bound: f64,
     // pub next: Option<Box<SimpleConfig>>, // for multiple rounds
