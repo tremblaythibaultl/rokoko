@@ -6,6 +6,7 @@ pub mod config;
 pub mod config_generator;
 pub mod evaluation_point_sampler;
 pub mod fold;
+pub mod hardness;
 pub mod intermediate_sumchecks;
 pub mod open;
 pub mod params;

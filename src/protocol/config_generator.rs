@@ -356,6 +356,16 @@ impl AuxSumcheckConfig {
         }
 
         if let Some(next) = &config.next {
+            // The next level commits to this level's `rank` outputs as they are
+            // (`recursive_commit`), with `rank` elements per digit plane, while its placement and
+            // its row length count `rank.next_power_of_two()`: the two agree only for a power of
+            // two.
+            assert!(
+                config.rank.is_power_of_two(),
+                "{name_prefix} level {depth}: a recursion level with a next level needs a \
+                 power-of-two rank, not {}",
+                config.rank
+            );
             path.push("next".to_string());
             // The child selector divides this block into `rank.next_power_of_two()` sub-blocks
             // (see the com-verify builders), so reserve that many.
@@ -623,6 +633,18 @@ mod tests {
         };
 
         let _config = aux_config.generate_config();
+    }
+
+    /// A level whose outputs a next level commits to has a power-of-two rank: rank 3 there is
+    /// refused, rank 3 at the most inner level is not.
+    #[test]
+    fn a_level_with_a_next_level_needs_a_power_of_two_rank() {
+        let mut aux = toy_config_aux();
+        aux.commitment_recursion.rank = 3;
+        assert!(std::panic::catch_unwind(|| aux.generate_config()).is_err());
+        let mut aux = toy_config_aux();
+        aux.opening_recursion.rank = 3;
+        aux.generate_config();
     }
 
     /// A power-of-two component has a single-bit binary decomposition, so it occupies one block.

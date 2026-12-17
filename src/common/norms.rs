@@ -302,9 +302,29 @@ pub fn exact_norm_does_not_wrap(squared_norm_bound: f64) -> bool {
 /// measured row calibrates `B`. For the trinomial family it is not one: it is the canonical norm
 /// over `sqrt(phi)`, between `sqrt(1/2)` and `sqrt(3/2)` times the coefficient norm of the same
 /// data, and a row pasted from it sets `B = NORM_MARGIN * sqrt(Tr / phi)`, held to
-/// `Tr / phi <= 1.5 B^2`. What calibration should record for that family is decided with its
-/// calibration (proposal, section 5, item 6). The extraction side does not depend on it:
-/// `extracted_norm_bound(B)` bounds whatever the check accepts, for any `B`.
+/// `Tr / phi <= 1.5 B^2`. That is what calibration records for that family, the readout as the
+/// verifier takes it, and not `sqrt(Tr / (1.5 phi))`:
+///
+/// - `B` stays a bound on the coefficient norm of honest data with the margin `NORM_MARGIN`, which
+///   the proposal's check `Tr / phi <= 1.5 B^2` is written for, the `1.5` being what completeness
+///   needs whatever the coupling of the halves (section 2.3 item 3). The readout is the
+///   coefficient norm of data whose halves are uncoupled, `Tr / phi = |w|^2 + <w_lo, w_hi>`.
+/// - On the p-26 and p-28 chains of `rings/goldilocks_k5.toml`, a calibration run against the
+///   coefficient norms a `debug-hardness` run prints for the same witness: the readout of the
+///   norm claim of rounds 0 to 4 is within 0.2% of the coefficient norm of the composed witness.
+///   Where a digit window is wider than the 64 bits of the modulus, the top digit of a uniform
+///   residue is off-centre in every coefficient, which couples the halves and puts the readout
+///   above the coefficient norm: by 3.0% to 3.5% for the most inner claims of rounds 0 to 3
+///   (22 digits of 3 bits, a 66-bit window), and by 3.5% (p-26) and 4.2% (p-28) for both claims
+///   of round 5, which its single levels of 6 digits of 11 bits and 5 of 13 (66 and 65 bits)
+///   dominate. The most inner claim of round 4, whose 16 digits of 4 bits are exactly 64 bits,
+///   is within 0.4% of its coefficient norm. Recording `sqrt(Tr / (1.5 phi))` instead would
+///   take 0.29 bits off every bound read through the trace, and set `B` at `0.81` to `0.85`
+///   times `NORM_MARGIN` times the coefficient norm of the measured data, which `B` would then
+///   no longer bound with the margin.
+///
+/// The extraction side does not depend on the choice: `extracted_norm_bound(B)` bounds whatever
+/// the check accepts, for any `B`.
 #[cfg(feature = "calibration")]
 pub mod calibration {
     use std::sync::Mutex;
@@ -350,8 +370,9 @@ pub mod calibration {
     /// Print what this run measured, as a table of headroom against the registered bounds and as
     /// an array literal to paste over the chain's `NB_*` constant. The literal holds the raw
     /// measurements; `assign_norm_bounds` applies `NORM_MARGIN` on top. For a norm claim the raw
-    /// measurement is the readout `sqrt(Tr / phi)`, which is the coefficient norm an `NB_*` entry
-    /// stands for on the power-of-two rings only (see the module documentation).
+    /// measurement is the readout `sqrt(Tr / phi)`: the coefficient norm an `NB_*` entry stands
+    /// for on the power-of-two rings, and on the trinomial family that of data with uncoupled
+    /// halves (see the module documentation).
     ///
     /// A round contributes a variable number of measurements, so rows are cut at each column-0
     /// label rather than by counting.
@@ -415,7 +436,7 @@ pub mod calibration {
         }
 
         // The rows are the measurements as they are: for a norm claim, the readout
-        // `sqrt(Tr / phi)`, a coefficient norm on the power-of-two rings only.
+        // `sqrt(Tr / phi)`.
         println!("\n=== calibration: paste over this chain's NB_* constant ===");
         println!("[[f64; 3]; {}] = [", rows.len());
         for row in rows.iter() {

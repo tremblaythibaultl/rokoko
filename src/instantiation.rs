@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use rokoko::common::config::NOF_BATCHES;
+use rokoko::common::config::{DEGREE, NOF_BATCHES};
 use rokoko::protocol::{
     config::{Config, SimpleConfig},
     config_generator::{AuxConfig, AuxProjection, AuxRecursionConfig, AuxSumcheckConfig},
@@ -92,6 +92,7 @@ pub(crate) fn initial_witness(set: ParamSet) -> InitialWitnessParams {
         decomposition_base_log: 16, // change to 8 for EN sets
         decomposition_chunks,
         initial_norm_log: 31, // change to 15 for EN sets
+        filled_coefficients: DEGREE,
     }
 }
 
@@ -607,8 +608,9 @@ pub static P_LAST: LazyLock<SimpleConfig> = LazyLock::new(|| SimpleConfig {
     projection_norm_bound: f64::INFINITY,
 });
 
-// The chains of an n128_d4 build are those of `crate::instantiation_n128_d4`.
-#[cfg(all(test, not(rokoko_ring = "n128_d4")))]
+// The chains of an n128_d4 or a goldilocks_k5 build are those of `crate::instantiation_n128_d4`
+// and `crate::instantiation_goldilocks_k5`.
+#[cfg(all(test, not(any(rokoko_ring = "n128_d4", rokoko_ring = "goldilocks_k5"))))]
 mod tests {
     use super::{exact_norm_chain, p_root_aux, ParamSet};
     use rokoko::protocol::config::Config;

@@ -92,16 +92,22 @@ pub struct SISLatticeEstimate {
 /// in the power basis, so the bound to pass is a coefficient norm, with the slack of
 /// `norms::extracted_norm_bound` where it comes out of a norm claim.
 pub fn estimate_rsis_security(params: &RSISParameters) -> Result<EstimatorResult, io::Error> {
-    let m_sis = params.m * DEGREE as u64;
-    let n_sis = params.n * DEGREE as u64;
-    let sis_params = SISParameters {
-        n: n_sis,
-        m: m_sis,
+    estimate_sis_security(&rsis_as_sis(params))
+}
+
+/// [`estimate_rsis_security`] before it is rounded up: `log2` of the cost of the instance.
+pub fn estimate_rsis_security_log2(params: &RSISParameters) -> Result<f64, io::Error> {
+    estimate_sis_security_log2(&rsis_as_sis(params))
+}
+
+fn rsis_as_sis(params: &RSISParameters) -> SISParameters {
+    SISParameters {
+        n: params.n * DEGREE as u64,
+        m: params.m * DEGREE as u64,
         q: MOD_Q,
         length_bound: params.length_bound,
         norm: Norm::L2,
-    };
-    estimate_sis_security(&sis_params)
+    }
 }
 
 /// Bit security of SIS against lattice reduction, rounded up, following `SIS.lattice` of the
@@ -109,22 +115,7 @@ pub fn estimate_rsis_security(params: &RSISParameters) -> Result<EstimatorResult
 /// conservative convention of [`SISLatticeOptions::default`]: ADPS16, the LGSA shape and no
 /// ignored coordinates; [`estimate_sis_lattice_infinity`] takes other options.
 pub fn estimate_sis_security(params: &SISParameters) -> Result<EstimatorResult, io::Error> {
-    let log2_rop = match params.norm {
-        Norm::L2 => {
-            if params.length_bound >= (params.q - 1) / 2 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "SIS trivially easy. Please set norm bound < (q-1)/2.",
-                ));
-            }
-            sis_lattice::cost_euclidean_log2(params)
-        }
-        Norm::Infinity => {
-            estimate_sis_lattice_infinity(params, &SISLatticeOptions::default())?.log2_rop
-        }
-    };
-
-    let rop = log2_rop.ceil();
+    let rop = estimate_sis_security_log2(params)?.ceil();
 
     if rop < 128.0 {
         println!(
@@ -133,6 +124,24 @@ pub fn estimate_sis_security(params: &SISParameters) -> Result<EstimatorResult, 
         );
     }
     Ok(EstimatorResult { secpar: rop })
+}
+
+/// [`estimate_sis_security`] before it is rounded up: `log2` of the cost of the instance.
+pub fn estimate_sis_security_log2(params: &SISParameters) -> Result<f64, io::Error> {
+    match params.norm {
+        Norm::L2 => {
+            if params.length_bound >= (params.q - 1) / 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SIS trivially easy. Please set norm bound < (q-1)/2.",
+                ));
+            }
+            Ok(sis_lattice::cost_euclidean_log2(params))
+        }
+        Norm::Infinity => {
+            Ok(estimate_sis_lattice_infinity(params, &SISLatticeOptions::default())?.log2_rop)
+        }
+    }
 }
 
 /// `SIS.lattice` for the infinity norm under `options`, unrounded. `Err` where the lattice
@@ -1304,20 +1313,25 @@ mod tests {
 
     /// Under the Goldilocks ring spec, module SIS is plain SIS with `n = rank * 96` and `q = p`
     /// (proposal, section 2.7): the estimate of a commitment is the reference value of that
-    /// instance, rounded up. With the degree or the modulus of another ring it is tens of bits
+    /// instance, rounded up, and the unrounded entry point gives the value itself. With the degree or the modulus of another ring it is tens of bits
     /// away (247 and 134 bits for the first row at degree 128 and at `q = 2^50 - 2687`).
     #[cfg(rokoko_family = "trinomial")]
     #[test]
     fn module_sis_over_the_goldilocks_ring_is_plain_sis_with_96_rows_per_rank_modulo_p() {
         assert_eq!((DEGREE, MOD_Q), (96, GOLDILOCKS_P));
         for (rank, m, length_bound, log2_rop) in GOLDILOCKS_L2_REFERENCE {
-            let estimate = estimate_rsis_security(&RSISParameters {
+            let instance = RSISParameters {
                 n: rank,
                 m,
                 length_bound,
-            })
-            .unwrap();
+            };
+            let estimate = estimate_rsis_security(&instance).unwrap();
             assert_eq!(estimate.secpar, log2_rop.ceil(), "rank {rank}, m {m}");
+            let unrounded = estimate_rsis_security_log2(&instance).unwrap();
+            assert!(
+                (unrounded - log2_rop).abs() < TOL,
+                "rank {rank}, m {m}: {unrounded}"
+            );
         }
     }
 
@@ -1362,23 +1376,29 @@ mod tests {
 
     /// Under the d2 and d4 ring specs, module SIS is plain SIS in the Euclidean norm with
     /// `n = rank * 128`, `m * 128` columns and the modulus of the spec: the estimate of a
-    /// commitment is the lattice estimator's value for that instance, rounded up.
+    /// commitment is the lattice estimator's value for that instance, rounded up, and the
+    /// unrounded entry point gives the value itself.
     #[cfg(any(rokoko_ring = "default", rokoko_ring = "n128_d4"))]
     #[test]
     fn module_sis_over_the_d2_and_d4_rings_matches_the_lattice_estimator() {
         assert_eq!(DEGREE, 128);
         assert!(MOD_Q == D2_Q || MOD_Q == D4_Q, "{MOD_Q}");
         for (rank, m, length_bound, log2_rop) in DEGREE_128_L2_REFERENCE {
-            let estimate = estimate_rsis_security(&RSISParameters {
+            let instance = RSISParameters {
                 n: rank,
                 m,
                 length_bound,
-            })
-            .unwrap();
+            };
+            let estimate = estimate_rsis_security(&instance).unwrap();
             assert_eq!(
                 estimate.secpar,
                 log2_rop.ceil(),
                 "rank {rank}, m {m}, bound {length_bound}"
+            );
+            let unrounded = estimate_rsis_security_log2(&instance).unwrap();
+            assert!(
+                (unrounded - log2_rop).abs() < TOL,
+                "rank {rank}, m {m}, bound {length_bound}: {unrounded}"
             );
         }
     }
@@ -1420,6 +1440,10 @@ mod tests {
         };
         let r = estimate_sis_security(&p).unwrap();
         assert_eq!(r.secpar, 47.0);
+        // The reference value of `l2_113_1000_2048_512`, which the rounded entry point takes up
+        // to 47.
+        let unrounded = estimate_sis_security_log2(&p).unwrap();
+        assert!((unrounded - 46.977962983288236).abs() < TOL, "{unrounded}");
     }
 
     #[test]

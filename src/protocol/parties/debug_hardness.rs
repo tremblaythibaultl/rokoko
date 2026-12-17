@@ -1,150 +1,203 @@
 //! Per-round norm tracking and RSIS hardness estimation (`debug-hardness`).
-//! The extracted witness norm is the worse of the rewinding bound and the JL
-//! projection bound, as in the paper's extraction analysis.
+//!
+//! Each check measures the norms of the honest run and hands them to `protocol::hardness`, which
+//! holds the extraction model: the extracted witness norm is the worse of the rewinding bound and
+//! the JL projection bound, as in the paper's extraction analysis. The estimates are those of the
+//! model at the norms this run produces, not at the limits the verifier accepts
+//! (`protocol::hardness` says where the two differ). What a run of the feature does:
+//!
+//! - Every round prints its report: the extracted and the argued witness bound, the two conditions
+//!   the projection argument needs (the no-wrap condition of the exact norm check and the modular
+//!   projection lemma, `theta <= q / 125`), and for every commitment its rank, length, bound and
+//!   estimate, the cost as the estimator computes it and rounded up.
+//! - The two conditions are asserted only on a round whose norm bounds are calibrated, that is
+//!   finite. On a round with an infinite bound, which is every round of a chain that has no
+//!   calibration table yet and of most test chains, they are printed and the run goes on. This
+//!   holds for the no-wrap condition as for the modular one: neither is asserted on every round.
+//! - An intermediate round is reported like the other rounds; its check does not end the process.
+//! - A round with the exact projection claim prints the measured image, the claim and the claim
+//!   times `sqrt(chunks)`, which is the bound the model uses. The bound of the containing
+//!   aggregate, which the model uses only for a round without the claim, is not printed for it.
+//! - The norms are coefficient norms of the prover's data. On the trinomial family a calibration
+//!   table holds the readout `sqrt(Tr / phi)` of the same data instead, so the report of a run
+//!   and `hardness::chain_from_table` on the table agree in the shape of every commitment and in
+//!   what is sent in the clear, and differ in the bounds that come from a norm claim by as much as
+//!   the readout differs from the coefficient norm (`norms::calibration`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
     common::{
         config::MOD_Q,
-        estimator::{estimate_rsis_security, RSISParameters},
         norms,
         ring_arithmetic::{Representation, RingElement},
     },
     protocol::{
         commitment::{RecursionConfig, RecursiveCommitmentWithAux},
         config::{IntermediateConfig, Projection, SimpleConfig, SumcheckConfig},
-        params::NORM_MARGIN,
+        hardness::{self, RoundReport, SumcheckNorms},
         sumchecks::helpers::plane_weight,
     },
 };
 
-/// Paper: alpha_rp = sqrt(30), the lower JL bound (Lemma "JL", kappa = 2^-128).
-const JL_ALPHA_RP: f64 = 5.477225575051661;
-
-/// Paper uses factor 8.0, but we use 6.0 
-/// we allow extractor to do one more fork over the folding base challenge c,
-/// we get
-/// Fw = F(v - v') = y(c - c') = yz 
-// for SIS-breakage, we rewind once more, but with c fixed, so that 
-/// Fw' =  F(v - v'') = y(c - c'') = yz'
-/// Then, if (w, z) \neq (w', z'), we have 
-/// F(wz' - w'z) = 0
-/// (wz' - w'z) = (v - v')(c- c') - (v - v'')(c - c'') \leq 6 op_norm_bound * v_norm
-/// as vc - vc cancels out
-/// cf. https://github.com/lattice-dogs/labrador/blob/8b6626b26afd4c0162ddd089759d21d3d51bfbdf/greyhound.c#L42
-const EXTRACTION_SLACK: f64 = 6.0;
-
-/// The L_2 norm of the level's undecomposed input, recomposed out of its digit planes. This is
-/// what the recomposition factor bounds, so printing it shows how much of that factor is slack.
+/// The L_2 norm of the level's undecomposed input, recomposed out of its digit planes, over every
+/// row of the level. This is what the recomposition factor bounds, so printing it shows how much of
+/// that factor is slack. The level commits its rows one after the other, each as its digit planes
+/// one after the other (`RecursionConfig::committed_len`); the rows past the placed ones are zero.
 fn recomposed_input_l2(rc: &RecursiveCommitmentWithAux, config: &RecursionConfig) -> f64 {
-    let row_len = rc.committed_data.len() / config.padded_chunks();
-    let mut recomposed = vec![RingElement::zero(Representation::IncompleteNTT); row_len];
-    let mut term = RingElement::zero(Representation::IncompleteNTT);
-    for plane in 0..config.decomposition_chunks {
-        let weight = plane_weight(config.decomposition_base_log, plane);
-        for element in 0..row_len {
-            term.set_from(&rc.committed_data[plane * row_len + element]);
-            term *= &weight;
-            recomposed[element] += &term;
-        }
-    }
-
+    let row_len = config.row_len();
+    let row_stride = row_len * config.padded_chunks();
+    assert_eq!(rc.committed_data.len(), config.committed_len());
     let mut sum = 0f64;
-    for element in recomposed.iter_mut() {
-        element.from_incomplete_ntt_to_strided_coefficients();
-        for &x in element.v.iter() {
-            let centered = if x < MOD_Q / 2 { x } else { MOD_Q - x } as f64;
-            sum += centered * centered;
+    let mut term = RingElement::zero(Representation::IncompleteNTT);
+    for row in 0..config.placements.len() {
+        let mut recomposed = vec![RingElement::zero(Representation::IncompleteNTT); row_len];
+        for plane in 0..config.decomposition_chunks {
+            let weight = plane_weight(config.decomposition_base_log, plane);
+            let start = row * row_stride + plane * row_len;
+            for element in 0..row_len {
+                term.set_from(&rc.committed_data[start + element]);
+                term *= &weight;
+                recomposed[element] += &term;
+            }
+        }
+        for element in recomposed.iter_mut() {
+            element.from_incomplete_ntt_to_strided_coefficients();
+            for &x in element.v.iter() {
+                let centered = if x < MOD_Q / 2 { x } else { MOD_Q - x } as f64;
+                sum += centered * centered;
+            }
         }
     }
     sum.sqrt()
 }
 
 /// What the projection norm claim measures: sqrt(SUM_j 2^{2 . base_log . j} . ||d_j||^2) over
-/// the level's own digit planes, taken from the composed witness the round commits to.
+/// the level's own digit planes, taken from the composed witness the round commits to, summed
+/// over the rows the level places (one, or the three rows of the fine image of the trinomial
+/// family).
 fn weighted_plane_norm(composed_witness: &[RingElement], config: &RecursionConfig) -> f64 {
     let total_vars = composed_witness.len().ilog2() as usize;
-    let placement = config.placement();
     let mut sum = 0f64;
-    for plane in 0..config.decomposition_chunks {
-        let prefix = placement.slice(plane, config.decomposition_chunks);
-        let length = 1 << (total_vars - prefix.length);
-        let start = prefix.prefix << (total_vars - prefix.length);
-        let weight = 2f64.powi((config.decomposition_base_log * plane) as i32);
-        let plane_norm = norms::l2_norm(&composed_witness[start..start + length]);
-        sum += weight * weight * plane_norm * plane_norm;
+    for placement in &config.placements {
+        for plane in 0..config.decomposition_chunks {
+            let prefix = placement.slice(plane, config.decomposition_chunks);
+            let length = 1 << (total_vars - prefix.length);
+            let start = prefix.prefix << (total_vars - prefix.length);
+            let weight = 2f64.powi((config.decomposition_base_log * plane) as i32);
+            let plane_norm = norms::l2_norm(&composed_witness[start..start + length]);
+            sum += weight * weight * plane_norm * plane_norm;
+        }
     }
     sum.sqrt()
 }
 
-fn recomposition_factor(base_log: usize, chunks: usize) -> f64 {
-    (0..chunks as i32)
-        .map(|i| 2f64.powi(2 * i * base_log as i32))
-        .sum::<f64>()
-        .sqrt()
-}
-
-/// The length bound an estimate is asked for, as the estimator takes it. `as u64` turns a NaN
-/// into zero, which the estimator reads as a bound nothing can meet and answers with security the
-/// data does not have, so every bound crosses into it through here.
-fn length_bound(norm: f64) -> u64 {
-    assert!(
-        norm.is_finite() && norm >= 0.0,
-        "{norm} is not a length bound the estimator can be given"
-    );
-    norm.ceil() as u64
+/// The data under every level of a recursion, as the prover holds it.
+fn print_recursion_data(rc: &RecursiveCommitmentWithAux, config: &RecursionConfig, name: &str) {
+    let mut level = Some((rc, config));
+    let mut depth = 0;
+    while let Some((rc, config)) = level {
+        assert_eq!(rc.committed_data.len(), config.committed_len());
+        println!(
+            "{}{name} level {depth} data: L_2 = {}, bit_len = {}",
+            "  ".repeat(depth + 1),
+            norms::l2_norm(&rc.committed_data),
+            norms::inf_norm(&rc.committed_data).max(1).ilog2(),
+        );
+        level = rc.next.as_deref().zip(config.next.as_deref());
+        depth += 1;
+    }
 }
 
 static ROUND_ID: AtomicUsize = AtomicUsize::new(0);
-static DEBUG_HARDNESS_FROM_ROUND: usize = 0;
 
-fn check_recursive_commitment(
-    rc: &RecursiveCommitmentWithAux,
-    config: &RecursionConfig,
-    name: &str,
-    extracted_norm: f64,
-    extracted_norm_most_inner: f64,
-    depth: usize,
-) {
-    let ell_inf_norm = norms::inf_norm(&rc.committed_data);
-    let ell_2_norm = norms::l2_norm(&rc.committed_data);
-
-    // The data under this commitment is bounded by a norm claim of the round, read through the
-    // trace: `extracted_norm_bound` is what such a claim leaves of a coefficient norm.
-    let current_extracted_norm = 2.0
-        * NORM_MARGIN
-        * norms::extracted_norm_bound(match config.next {
-            Some(_) => extracted_norm,
-            None => extracted_norm_most_inner,
-        });
-
-    let hardness = estimate_rsis_security(&RSISParameters {
-        m: rc.committed_data.len() as u64,
-        n: config.rank as u64,
-        length_bound: length_bound(current_extracted_norm),
-    });
-    let indent = "  ".repeat(depth);
-    println!(
-        "{}Recursive Commitment '{}' norms: L_2 = {}, bit_len = {}, MOD_Q = {} => estimated security for extraction: {:?} with rank {}",
-        indent,
-        name,
-        ell_2_norm,
-        ell_inf_norm.ilog2(),
-        MOD_Q,
-        hardness,
-        config.rank,
-    );
-
-    if let (Some(next_rc), Some(next_config)) = (&rc.next, &config.next) {
-        check_recursive_commitment(
-            next_rc,
-            next_config,
-            name,
-            extracted_norm,
-            extracted_norm_most_inner,
-            depth + 1,
+/// Prints the report and asserts the conditions of the projection argument: a run past either one
+/// has a witness bound the extraction cannot use. A round whose norm bounds are not calibrated
+/// (infinite, as in a chain without a calibration table yet or in a test chain) holds no norm, so
+/// there is no extraction for the conditions to serve: they are printed and not asserted.
+fn conclude(report: &RoundReport, calibrated: bool) {
+    report.print();
+    if !calibrated {
+        println!(
+            "Round {} has no calibrated norm bounds: the conditions are not asserted",
+            report.round
         );
+        return;
+    }
+    if let Some(weakest) = report.weakest() {
+        println!(
+            "Weakest commitment of round {}: {} with {} bits",
+            report.round,
+            weakest.name,
+            weakest.bits.map_or("no".to_string(), |b| b.to_string())
+        );
+    }
+    let argued = report.argued_witness_bound;
+    assert!(
+        report.no_wrap != Some(false),
+        "Witness bound too large for inner-product norm extraction! ({} * {})^2 * {} = {} is past \
+         {} / 2 = {}, ratio: {}",
+        argued,
+        crate::protocol::params::NORM_MARGIN,
+        norms::TRACE_NORM_FACTOR,
+        norms::TRACE_NORM_FACTOR * (argued * crate::protocol::params::NORM_MARGIN).powi(2),
+        MOD_Q,
+        MOD_Q as f64 / 2f64,
+        norms::TRACE_NORM_FACTOR * (argued * crate::protocol::params::NORM_MARGIN).powi(2)
+            / (MOD_Q as f64 / 2f64)
+    );
+    assert!(
+        report.modular_projection != Some(false),
+        "Witness bound past the modular projection lemma: theta = {argued} > q / b = {} / {} = {}",
+        MOD_Q,
+        hardness::JL_MODULAR_B,
+        MOD_Q as f64 / hardness::JL_MODULAR_B
+    );
+}
+
+/// The norms of a sumcheck round as the model takes them, from the data the prover holds: the
+/// composed witness, the most inner data of every recursion together, and the round's projection
+/// claim where it makes one.
+fn measure_sumcheck_round(
+    config: &SumcheckConfig,
+    next_round_data: &[RingElement],
+    rc_commitment: &RecursiveCommitmentWithAux,
+    rc_opening: &RecursiveCommitmentWithAux,
+    rc_coarse_projection: Option<&RecursiveCommitmentWithAux>,
+    rc_fine_projection: Option<(&RecursiveCommitmentWithAux, &RecursiveCommitmentWithAux)>,
+) -> SumcheckNorms {
+    // The squares are accumulated in f64: a squared L_2 norm of this data does not fit a u64.
+    let squared = |rc: &RecursiveCommitmentWithAux| {
+        norms::l2_norm(&rc.most_inner_commitment_with_aux().committed_data).powi(2)
+    };
+    let mut most_inner_squared = squared(rc_commitment) + squared(rc_opening);
+    match (rc_coarse_projection, rc_fine_projection) {
+        (Some(rc_projection), _) => most_inner_squared += squared(rc_projection),
+        (_, Some((rc_ct, rc_batched))) => {
+            most_inner_squared += squared(rc_ct) + squared(rc_batched)
+        }
+        _ => {}
+    }
+
+    let projection = config.projection_norm_scope().map(|scope| {
+        let rc_projection = match (rc_coarse_projection, rc_fine_projection) {
+            (Some(rc_projection), _) => rc_projection,
+            (_, Some((rc_ct, _))) => rc_ct,
+            _ => unreachable!("a round with a projection claim has a projection"),
+        };
+        let claim = weighted_plane_norm(next_round_data, scope);
+        println!(
+            "Projection image L_2 {}: claimed (weighted planes) {claim}, times sqrt(chunks) {}",
+            recomposed_input_l2(rc_projection, scope),
+            claim * (scope.decomposition_chunks as f64).sqrt(),
+        );
+        claim
+    });
+
+    SumcheckNorms {
+        total: norms::l2_norm(next_round_data),
+        most_inner: most_inner_squared.sqrt(),
+        projection,
     }
 }
 
@@ -158,247 +211,49 @@ pub fn check_sumcheck_round(
     rc_fine_projection: Option<(&RecursiveCommitmentWithAux, &RecursiveCommitmentWithAux)>,
     _next_level_width: usize, // this seems not needed, but we keep it for now to avoid changing the function signature
 ) {
-    // we run in on reference run used as a avg case and we put some slack 
-    if ROUND_ID.fetch_add(1, Ordering::Relaxed) < DEBUG_HARDNESS_FROM_ROUND {
-        return;
-    }
+    let round = ROUND_ID.fetch_add(1, Ordering::Relaxed);
+    println!("=== Debug Hardness Check (sumcheck round {round}) ===");
 
-    println!("=== Debug Hardness Check ===");
-
-    let recommited_ell_inf_norm = norms::inf_norm(next_round_data);
-    let recommited_ell_2_norm = norms::l2_norm(next_round_data);
-
-    // The squares are accumulated in f64: a squared L_2 norm of this data does not fit a u64.
-    let most_inner_commitment_data_ell_2 = {
-        let squared = |data: &[RingElement]| norms::l2_norm(data).powi(2);
-
-        let commitment_data = &rc_commitment
-            .most_inner_commitment_with_aux()
-            .committed_data;
-        let norm_commitment_data_ell_2_sq = squared(commitment_data);
-
-        let opening_data = &rc_opening.most_inner_commitment_with_aux().committed_data;
-        let norm_opening_data_ell_2_sq = squared(opening_data);
-
-        let norm_projection_data_ell_2_sq = match (rc_coarse_projection, rc_fine_projection) {
-            (Some(rc_proj), _) => squared(&rc_proj.most_inner_commitment_with_aux().committed_data),
-            (_, Some((rc_ct, rc_batched))) => {
-                squared(&rc_ct.most_inner_commitment_with_aux().committed_data)
-                    + squared(&rc_batched.most_inner_commitment_with_aux().committed_data)
-            }
-            _ => 0.0,
-        };
-        (norm_commitment_data_ell_2_sq + norm_opening_data_ell_2_sq + norm_projection_data_ell_2_sq)
-            .sqrt()
-    };
-    println!(
-        "Most inner commitment data L_2 norm: {}",
-        most_inner_commitment_data_ell_2
-    );
-
-    // the packed vector minus the most-inner commitment data: decomposed folded witness etc.
-    // A non-finite difference would reach the estimator as `length_bound: 0` -- the `as u64` cast
-    // of a NaN -- and be reported as security this data does not have, so it fails loudly here
-    // instead; float slack alone is allowed to take the difference below zero.
-    let rest_squared = recommited_ell_2_norm.powi(2) - most_inner_commitment_data_ell_2.powi(2);
-    assert!(
-        rest_squared.is_finite(),
-        "norm accounting is not finite: packed vector {recommited_ell_2_norm}, \
-         most inner commitment data {most_inner_commitment_data_ell_2}"
-    );
-    let recommited_ell_2_norm_rest = rest_squared.max(0.0).sqrt();
-
-    check_recursive_commitment(
+    let measured = measure_sumcheck_round(
+        config,
+        next_round_data,
         rc_commitment,
-        &config.commitment_recursion,
-        "Commitment",
-        recommited_ell_2_norm_rest,
-        most_inner_commitment_data_ell_2,
-        0,
-    );
-
-    check_recursive_commitment(
         rc_opening,
-        &config.opening_recursion,
-        "Opening",
-        recommited_ell_2_norm_rest,
-        most_inner_commitment_data_ell_2,
-        0,
+        rc_coarse_projection,
+        rc_fine_projection,
     );
-
-    if let (Some(rc_projection), Projection::Coarse(projection_config)) =
-        (rc_coarse_projection, &config.projection_recursion)
-    {
-        check_recursive_commitment(
-            rc_projection,
-            projection_config,
-            "Projection Image",
-            recommited_ell_2_norm_rest,
-            most_inner_commitment_data_ell_2,
-            0,
-        );
-    }
-
-    if let (Some((rc_ct, rc_batched)), Projection::Fine(projection_config)) =
-        (rc_fine_projection, &config.projection_recursion)
-    {
-        check_recursive_commitment(
-            rc_ct,
-            &projection_config.recursion_constant_term,
-            "Fine Projection Constant Term",
-            recommited_ell_2_norm_rest,
-            most_inner_commitment_data_ell_2,
-            0,
-        );
-        check_recursive_commitment(
-            rc_batched,
-            &projection_config.recursion_batched_projection,
-            "Fine Projection Batched",
-            recommited_ell_2_norm_rest,
-            most_inner_commitment_data_ell_2,
-            0,
-        );
-    }
+    let inf = norms::inf_norm(next_round_data);
     println!(
-        "Next round data norms: L_inf = {}, bit_len = {}, L_2 = {}, MOD_Q = {}",
-        recommited_ell_inf_norm,
-        recommited_ell_inf_norm.ilog2(),
-        recommited_ell_2_norm,
-        MOD_Q
+        "Next round data norms: L_inf = {inf}, bit_len = {}, L_2 = {}, most inner L_2 = {}, rest L_2 = {}, MOD_Q = {MOD_Q}",
+        inf.max(1).ilog2(),
+        measured.total,
+        measured.most_inner,
+        measured.rest(),
     );
-
-    let recomposed_witness_bound = recommited_ell_2_norm_rest
-        * recomposition_factor(
-            config.witness_decomposition_base_log,
-            config.witness_decomposition_chunks,
-        );
-
-
-    // The folded witness is bounded through a norm claim (`extracted_norm_bound`). The expansion
-    // factor is that of one challenge, and a difference of two challenges stretches a coefficient
-    // norm by up to twice it. `EXTRACTION_SLACK` counts single challenges, not differences: the
-    // six products of one opening and one challenge left in `(v - v')(c - c') - (v - v'')(c - c'')`
-    // once the `v c` terms cancel, each within the expansion factor times the bound on an opening.
-    let extracted_witness_bound = norms::extracted_norm_bound(recomposed_witness_bound)
-        * norms::expansion_factor()
-        * EXTRACTION_SLACK;
-
-    // Without the round's own projection claim the image is only covered by a containing
-    // aggregate: the decomposed projection image is the outermost block of its own recursion and
-    // so sits in the rest, unless a single-level recursion puts it among the most inner
-    // commitment data.
-    let projection_block_norm = |proj_config: &RecursionConfig| {
-        if proj_config.next.is_some() {
-            recommited_ell_2_norm_rest
-        } else {
-            most_inner_commitment_data_ell_2
+    print_recursion_data(rc_commitment, &config.commitment_recursion, "commitment");
+    print_recursion_data(rc_opening, &config.opening_recursion, "opening");
+    match (
+        &config.projection_recursion,
+        rc_coarse_projection,
+        rc_fine_projection,
+    ) {
+        (Projection::Coarse(recursion), Some(rc), _) => {
+            print_recursion_data(rc, recursion, "projection image")
         }
-    };
-
-    if let Some(proj_config) = config.projection_norm_scope() {
-        let recomposed = match (rc_coarse_projection, rc_fine_projection) {
-            (Some(rc_proj), _) => recomposed_input_l2(rc_proj, proj_config),
-            (_, Some((rc_ct, _))) => recomposed_input_l2(rc_ct, proj_config),
-            _ => 0.0,
-        };
-        let claim = weighted_plane_norm(next_round_data, proj_config);
-        let factor = recomposition_factor(
-            proj_config.decomposition_base_log,
-            proj_config.decomposition_chunks,
-        );
-        println!(
-            "Projection image L_2 {recomposed}: claimed bound {}, aggregate bound {}",
-            claim * (proj_config.decomposition_chunks as f64).sqrt(),
-            recommited_ell_2_norm_rest * factor
-        );
-    }
-
-    // The claim carries SUM_j 2^{2 . base_log . j} . ||d_j||^2; Cauchy-Schwarz over the
-    // `chunks` planes turns it into a bound on the recomposed image. Lacking that per-plane
-    // split, the aggregate path pays the full recomposition factor.
-    let recomposed_projection_bound = match config.projection_norm_scope() {
-        Some(proj_config) => {
-            weighted_plane_norm(next_round_data, proj_config)
-                * (proj_config.decomposition_chunks as f64).sqrt()
-        }
-        None => match &config.projection_recursion {
-            Projection::Coarse(proj_config) => {
-                projection_block_norm(proj_config)
-                    * recomposition_factor(
-                        proj_config.decomposition_base_log,
-                        proj_config.decomposition_chunks,
-                    )
-            }
-            Projection::Fine(proj_config) => {
-                let constant_term = &proj_config.recursion_constant_term;
-                projection_block_norm(constant_term)
-                    * recomposition_factor(
-                        constant_term.decomposition_base_log,
-                        constant_term.decomposition_chunks,
-                    )
-            }
-            Projection::Skip => 0.0, // not used
-        },
-    };
-
-    // The projection lemma is in the coefficient norm on both sides: of the image, which a
-    // sumcheck round bounds through a norm claim (`extracted_norm_bound`, whatever the padding of
-    // the committed image), and of the witness. On the trinomial family with the exact projection
-    // claim on, this line is not reached yet: `weighted_plane_norm` above asks its level for a
-    // single placement (`RecursionConfig::placement`), and the fine image of that family is
-    // committed in three rows (proposal, section 2.3 item 2), so it panics first. Handling the
-    // multi-row image here belongs to the instantiation (proposal, section 5, item 6).
-    let argued_witness_bound =
-        norms::extracted_norm_bound(recomposed_projection_bound) / JL_ALPHA_RP;
-
-    let worse_bound = if extracted_witness_bound > argued_witness_bound {
-        println!(
-            "Using extracted witness bound {} for security estimation.",
-            extracted_witness_bound
-        );
-        extracted_witness_bound
-    } else {
-        println!(
-            "Using projection-argued witness bound {} for security estimation.",
-            argued_witness_bound
-        );
-        argued_witness_bound
-    };
-
-    // we have a joint boudn on random projection from the next round extraction (i.e. not per column) 
-    // that is extracted_witness_bound which argues about the joint norm of the witness and one column must be less that that.
-
-    match &config.projection_recursion {
-        Projection::Skip => {
-            // no projection: inner-product norm extraction is not available anyway
-        }
-        _ => {
-            let bound = argued_witness_bound * argued_witness_bound * NORM_MARGIN * NORM_MARGIN;
-            // The no-wrap condition of the exact norm check, `(fhat / phi) r' beta'^2 <= q / 2`.
-            assert!(
-                norms::exact_norm_does_not_wrap(bound),
-                "Witness bound too large for inner-product norm extraction! {}^2 * {}^2 = {}, and {} * {} = {} is past {} / 2 = {}, ratio: {}",
-                argued_witness_bound,
-                NORM_MARGIN,
-                bound,
-                norms::TRACE_NORM_FACTOR,
-                bound,
-                norms::TRACE_NORM_FACTOR * bound,
-                MOD_Q,
-                MOD_Q as f64 / 2f64,
-                norms::TRACE_NORM_FACTOR * bound / (MOD_Q as f64 / 2f64)
+        (Projection::Fine(fine), _, Some((rc_ct, rc_batched))) => {
+            print_recursion_data(rc_ct, &fine.recursion_constant_term, "fine constant term");
+            print_recursion_data(
+                rc_batched,
+                &fine.recursion_batched_projection,
+                "fine batched",
             );
         }
+        _ => {}
     }
 
-    let basic_commitment_security = estimate_rsis_security(&RSISParameters {
-        m: config.witness_height as u64,
-        n: config.basic_commitment_rank as u64,
-        length_bound: length_bound(worse_bound),
-    });
-    println!(
-        "Basic commitment estimated security for extraction: {:?} with rank {}",
-        basic_commitment_security, config.basic_commitment_rank
+    conclude(
+        &hardness::sumcheck_round(round, config, &measured),
+        config.norm_bound.is_finite() && config.most_inner_norm_bound.is_finite(),
     );
 }
 
@@ -408,71 +263,19 @@ pub fn check_intermediate_round(
     folded_witness_data: &[RingElement],
     projection_image_ct_data: &[RingElement],
 ) {
-    println!("Debug hardness check for intermediate round is broken, but we don't use it! Fix it if you need it.");
-    std::process::exit(1);
-//     println!("=== Debug Hardness Check for Intermediate Round ===");
+    let round = ROUND_ID.fetch_add(1, Ordering::Relaxed);
+    println!("=== Debug Hardness Check (intermediate round {round}) ===");
 
-//     let recommited_ell_2_norm = norms::l2_norm(next_round_witness_data);
-//     let recommited_ell_inf_norm = norms::inf_norm(next_round_witness_data);
-//     println!(
-//         "Next round witness norms: L_2 = {}, L_inf = {}, bit_len = {}, MOD_Q = {}",
-//         recommited_ell_2_norm,
-//         recommited_ell_inf_norm,
-//         recommited_ell_inf_norm.ilog2(),
-//         MOD_Q
-//     );
-
-//     let folded_witness_ell_2_norm = norms::l2_norm(folded_witness_data);
-//     let folded_witness_inf_norm = norms::inf_norm(folded_witness_data);
-//     println!(
-//         "Folded witness norms: L_2 = {}, L_inf = {}, bit_len = {}, MOD_Q = {}",
-//         folded_witness_ell_2_norm,
-//         folded_witness_inf_norm,
-//         folded_witness_inf_norm.ilog2(),
-//         MOD_Q
-//     );
-
-//     let recomposed_witness_bound = recommited_ell_2_norm
-//         * (config
-//             .witness_decomposition_base_log
-//             .pow((config.witness_decomposition_chunks - 1) as u32)) as f64;
-
-//     println!("Folded witness norm: {}", recomposed_witness_bound);
-
-//     let projection_l2_norm = norms::l2_norm_coeffs(projection_image_ct_data);
-
-//     let extracted_witness_bound = recomposed_witness_bound * T_OP_NORM_BOUND * EXTRACTION_SLACK;
-
-//     let argued_witness_bound = projection_l2_norm / JL_ALPHA_RP;
-
-//     assert!(
-//         argued_witness_bound * argued_witness_bound < (MOD_Q as f64 / 2f64),
-//         "Projection-argued witness bound too large for inner-product norm extraction!"
-//     );
-
-//     let worse_bound = if extracted_witness_bound > argued_witness_bound {
-//         println!(
-//             "Using extracted witness bound {} for security estimation.",
-//             extracted_witness_bound
-//         );
-//         extracted_witness_bound
-//     } else {
-//         println!(
-//             "Using projection-argued witness bound {} for security estimation.",
-//             argued_witness_bound
-//         );
-//         argued_witness_bound
-//     };
-
-//     let basic_commitment_security = estimate_rsis_security(&RSISParameters {
-//         m: config.witness_height as u64,
-//         n: config.basic_commitment_rank as u64,
-//         length_bound: worse_bound.ceil() as u64,
-//     });
-//     println!(
-//         "Basic commitment estimated security for extraction: {:?} with rank {}",
-//         basic_commitment_security, config.basic_commitment_rank
-//     );
+    let composed = norms::l2_norm(next_round_witness_data);
+    let projection = norms::l2_norm_coeffs(projection_image_ct_data);
+    println!(
+        "Next round witness L_2 = {composed}, folded witness L_2 = {}, projection image L_2 = {projection}",
+        norms::l2_norm(folded_witness_data),
+    );
+    conclude(
+        &hardness::intermediate_round(round, config, composed, projection),
+        config.norm_bound.is_finite() && config.projection_norm_bound.is_finite(),
+    );
 }
 
 pub fn check_simple_round(
@@ -480,40 +283,319 @@ pub fn check_simple_round(
     folded_witness_data: &[RingElement],
     projection_image_ct_data: &[RingElement],
 ) {
-    println!("=== Debug Hardness Check for Simple Round ===");
+    let round = ROUND_ID.fetch_add(1, Ordering::Relaxed);
+    println!("=== Debug Hardness Check for Simple Round ({round}) ===");
 
-    let folded_witness_l2_norm = norms::l2_norm(folded_witness_data);
-    println!("Folded witness norm: {}", folded_witness_l2_norm);
+    let folded = norms::l2_norm(folded_witness_data);
+    let projection = norms::l2_norm_coeffs(projection_image_ct_data);
+    println!("Folded witness norm: {folded}, projection image norm: {projection}");
+    conclude(
+        &hardness::simple_round(round, config, folded, projection),
+        config.witness_norm_bound.is_finite() && config.projection_norm_bound.is_finite(),
+    );
+}
 
-    let projection_l2_norm = norms::l2_norm_coeffs(projection_image_ct_data);
-
-    // The last round sends the folded witness and the projection image, and the verifier measures
-    // their coefficient norms: only the expansion factor of the challenges depends on the ring.
-    let extracted_witness_bound =
-        folded_witness_l2_norm * norms::expansion_factor() * EXTRACTION_SLACK * NORM_MARGIN;
-
-    let argued_witness_bound = projection_l2_norm / JL_ALPHA_RP;
-    let worse_bound = if extracted_witness_bound > argued_witness_bound {
-        println!(
-            "Using extracted witness bound {} for security estimation.",
-            extracted_witness_bound
-        );
-        extracted_witness_bound
-    } else {
-        println!(
-            "Using projection-argued witness bound {} for security estimation.",
-            argued_witness_bound
-        );
-        argued_witness_bound
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        commitment::{Placement, Prefix},
+        hardness::tests::{toy, toy_intermediate, toy_last},
     };
 
-    let basic_commitment_security = estimate_rsis_security(&RSISParameters {
-        m: config.witness_height as u64,
-        n: config.basic_commitment_rank as u64,
-        length_bound: length_bound(worse_bound),
-    });
-    println!(
-        "Basic commitment estimated security for extraction: {:?} with rank {}",
-        basic_commitment_security, config.basic_commitment_rank
-    );
+    /// An element with the given centred coefficients, in the representation the prover holds
+    /// its data in.
+    fn element(coefficients: &[i64]) -> RingElement {
+        let mut element = coefficient_element(coefficients);
+        element.to_representation(Representation::IncompleteNTT);
+        element
+    }
+
+    /// An element with the given centred coefficients, as a round sends an image in the clear.
+    fn coefficient_element(coefficients: &[i64]) -> RingElement {
+        let mut element = RingElement::zero(Representation::Coefficients);
+        for (slot, &c) in element.v.iter_mut().zip(coefficients) {
+            *slot = if c < 0 {
+                MOD_Q - c.unsigned_abs()
+            } else {
+                c as u64
+            };
+        }
+        element
+    }
+
+    /// `len` elements, the first with the given coefficients and the others zero.
+    fn data(len: usize, coefficients: &[i64]) -> Vec<RingElement> {
+        let mut data = vec![RingElement::zero(Representation::IncompleteNTT); len];
+        data[0] = element(coefficients);
+        data
+    }
+
+    /// The data of a two-level recursion of the shape of `config`: one coefficient vector in
+    /// its level 0 and one in its most inner level.
+    fn committed(
+        config: &RecursionConfig,
+        outer: &[i64],
+        inner: &[i64],
+    ) -> RecursiveCommitmentWithAux {
+        let next = config.next.as_deref().expect("a two-level recursion");
+        assert!(next.next.is_none());
+        let level = |config: &RecursionConfig, coefficients, next| RecursiveCommitmentWithAux {
+            decomposition_base_log: config.decomposition_base_log,
+            decomposition_chunks: config.decomposition_chunks,
+            committed_data: data(config.committed_len(), coefficients),
+            commitment: Vec::new(),
+            next,
+        };
+        level(config, outer, Some(Box::new(level(next, inner, None))))
+    }
+
+    fn coarse(config: &SumcheckConfig) -> &RecursionConfig {
+        match &config.projection_recursion {
+            Projection::Coarse(recursion) => recursion,
+            _ => unreachable!("the toy round has a coarse projection"),
+        }
+    }
+
+    /// The norms a sumcheck round is reported at are those of the prover's data: the composed
+    /// witness, here with coefficients 3000 and 4000, has norm 5000; the most inner data of the
+    /// three recursions, with norms 2000, 2000 and 1000, has norm 3000 together, whatever their
+    /// level 0 holds; and the rest is 4000. A fine projection adds the most inner data of its two
+    /// recursions.
+    #[test]
+    fn a_sumcheck_round_is_measured_on_the_data_of_the_prover() {
+        let config = toy();
+        let composed = data(config.composed_witness_length, &[3000, -4000]);
+        let commitment = committed(&config.commitment_recursion, &[7, 7], &[2000]);
+        let opening = committed(&config.opening_recursion, &[9], &[1200, -1600]);
+        let projection = committed(coarse(&config), &[11, 13], &[-1000]);
+        let measured = measure_sumcheck_round(
+            &config,
+            &composed,
+            &commitment,
+            &opening,
+            Some(&projection),
+            None,
+        );
+        assert_eq!(
+            (measured.total, measured.most_inner, measured.projection),
+            (5000.0, 3000.0, None)
+        );
+        assert_eq!(measured.rest(), 4000.0);
+
+        let fine = measure_sumcheck_round(
+            &config,
+            &composed,
+            &commitment,
+            &opening,
+            None,
+            Some((&projection, &commitment)),
+        );
+        // 2000^2 + 2000^2 + 1000^2 + 2000^2 = 13 * 10^6.
+        assert_eq!((fine.total, fine.most_inner), (5000.0, 13e6f64.sqrt()));
+        let none = measure_sumcheck_round(&config, &composed, &commitment, &opening, None, None);
+        assert_eq!(none.most_inner, 8e6f64.sqrt());
+    }
+
+    /// The exact projection claim of a level placed in several rows, as the fine image of the
+    /// trinomial family is (three rows), covers every row: `SUM_rows SUM_j 2^{2 b j} |d_j|^2`.
+    /// Element `i` of the witness below is the constant `i + 1`. The level has digits of 2 bits
+    /// in 2 planes and three rows of 4 elements at elements 4, 8 and 20, each row its plane 0
+    /// then its plane 1:
+    ///
+    /// ```text
+    /// planes 0: 5^2 + 6^2 + 9^2 + 10^2 + 21^2 + 22^2 = 1167
+    /// planes 1: 7^2 + 8^2 + 11^2 + 12^2 + 23^2 + 24^2 = 1483,  1167 + 2^4 * 1483 = 24895
+    /// ```
+    ///
+    /// The first row alone gives 1869, and the witness outside the rows does not count.
+    #[test]
+    fn the_weighted_plane_norm_covers_every_row_of_a_level() {
+        let witness: Vec<RingElement> = (0..32).map(|i| element(&[i + 1])).collect();
+        let row = |prefix| Placement::single(4, Prefix { prefix, length: 3 });
+        let level = RecursionConfig {
+            decomposition_base_log: 2,
+            decomposition_chunks: 2,
+            rank: 1,
+            placements: vec![row(1), row(2), row(5)],
+            next: None,
+        };
+        let close = |norm: f64, squared: f64| (norm * norm / squared - 1.0).abs() < 1e-12;
+        assert!(close(weighted_plane_norm(&witness, &level), 24895.0));
+        let first_row = RecursionConfig {
+            placements: vec![row(1)],
+            ..level
+        };
+        assert!(close(weighted_plane_norm(&witness, &first_row), 1869.0));
+    }
+
+    /// A round that makes the exact projection claim is measured with it: the weighted norm of
+    /// the planes of its image in the composed witness, zero for a witness that is zero there.
+    /// With every element of the composed witness the constant 1, the 3 planes of the toy
+    /// round's image, 2048 elements each with weights 1, 2^7 and 2^14, give
+    /// `sqrt(2048 (1 + 2^14 + 2^28))`.
+    #[test]
+    fn a_round_with_the_exact_projection_claim_is_measured_with_it() {
+        let mut config = toy();
+        config.exact_projection_norm = true;
+        let commitment = committed(&config.commitment_recursion, &[1], &[1]);
+        let projection = committed(coarse(&config), &[1], &[1]);
+        let measure = |composed: &[RingElement]| {
+            measure_sumcheck_round(
+                &config,
+                composed,
+                &commitment,
+                &commitment,
+                Some(&projection),
+                None,
+            )
+            .projection
+        };
+        let zeros =
+            vec![RingElement::zero(Representation::IncompleteNTT); config.composed_witness_length];
+        assert_eq!(measure(&zeros), Some(0.0));
+        let ones = vec![element(&[1]); config.composed_witness_length];
+        let expected = (2048.0 * (1.0 + 2f64.powi(14) + 2f64.powi(28))).sqrt();
+        assert!((measure(&ones).unwrap() / expected - 1.0).abs() < 1e-12);
+    }
+
+    fn panic_message(outcome: std::thread::Result<()>) -> Option<String> {
+        outcome.err().map(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        })
+    }
+
+    fn concluding(report: &RoundReport, calibrated: bool) -> Option<String> {
+        panic_message(std::panic::catch_unwind(|| conclude(report, calibrated)))
+    }
+
+    /// On a calibrated round a condition that fails stops the run, each with its own message; a
+    /// round whose conditions hold, or which has none (no projection), passes. On a round that
+    /// is not calibrated nothing is asserted.
+    #[test]
+    fn a_failed_condition_panics_on_a_calibrated_round_only() {
+        let report = |no_wrap, modular_projection| RoundReport {
+            round: 0,
+            commitments: Vec::new(),
+            extracted_witness_bound: 1e6,
+            argued_witness_bound: 1e9,
+            no_wrap,
+            modular_projection,
+        };
+        let wraps = concluding(&report(Some(false), Some(true)), true).expect("a panic");
+        assert!(wraps.contains("inner-product norm extraction"), "{wraps}");
+        let past = concluding(&report(Some(true), Some(false)), true).expect("a panic");
+        assert!(past.contains("modular projection lemma"), "{past}");
+        assert!(concluding(&report(Some(false), Some(false)), true).is_some());
+        assert_eq!(concluding(&report(Some(true), Some(true)), true), None);
+        assert_eq!(concluding(&report(None, None), true), None);
+        for no_wrap in [Some(false), Some(true), None] {
+            for modular in [Some(false), Some(true), None] {
+                assert_eq!(concluding(&report(no_wrap, modular), false), None);
+            }
+        }
+    }
+
+    /// An image whose argued bound, a quarter of the modulus over `sqrt(30)`, is past both
+    /// conditions on any ring.
+    fn huge_image() -> Vec<RingElement> {
+        vec![coefficient_element(&[(MOD_Q / 4) as i64])]
+    }
+
+    /// The last round asserts its conditions when both of its norm bounds are finite, and only
+    /// prints them when either is not.
+    #[test]
+    fn the_last_round_asserts_its_conditions_when_its_bounds_are_calibrated() {
+        let folded = data(4, &[100]);
+        let small_image = vec![coefficient_element(&[100, -100])];
+        let check = |witness_bound: f64, projection_bound: f64, image: &[RingElement]| {
+            let config = SimpleConfig {
+                witness_norm_bound: witness_bound,
+                projection_norm_bound: projection_bound,
+                ..toy_last()
+            };
+            panic_message(std::panic::catch_unwind(|| {
+                check_simple_round(&config, &folded, image)
+            }))
+        };
+        let message = check(1e3, 1e3, &huge_image()).expect("a panic");
+        assert!(
+            message.contains("inner-product norm extraction"),
+            "{message}"
+        );
+        assert_eq!(check(1e3, 1e3, &small_image), None);
+        assert_eq!(check(f64::INFINITY, f64::INFINITY, &huge_image()), None);
+        assert_eq!(check(1e3, f64::INFINITY, &huge_image()), None);
+        assert_eq!(check(f64::INFINITY, 1e3, &huge_image()), None);
+    }
+
+    /// An intermediate round is reported and returns; it asserts its conditions when both of its
+    /// norm bounds are finite.
+    #[test]
+    fn an_intermediate_round_asserts_its_conditions_when_its_bounds_are_calibrated() {
+        let composed = data(8, &[30, 40]);
+        let folded = data(4, &[100]);
+        let small_image = vec![coefficient_element(&[100, -100])];
+        let check = |norm_bound: f64, projection_bound: f64, image: &[RingElement]| {
+            let config = IntermediateConfig {
+                norm_bound,
+                projection_norm_bound: projection_bound,
+                ..toy_intermediate()
+            };
+            panic_message(std::panic::catch_unwind(|| {
+                check_intermediate_round(&config, &composed, &folded, image)
+            }))
+        };
+        let message = check(1e3, 1e3, &huge_image()).expect("a panic");
+        assert!(
+            message.contains("inner-product norm extraction"),
+            "{message}"
+        );
+        assert_eq!(check(1e3, 1e3, &small_image), None);
+        assert_eq!(check(f64::INFINITY, f64::INFINITY, &huge_image()), None);
+        assert_eq!(check(f64::INFINITY, f64::INFINITY, &small_image), None);
+        assert_eq!(check(1e3, f64::INFINITY, &huge_image()), None);
+        assert_eq!(check(f64::INFINITY, 1e3, &huge_image()), None);
+    }
+
+    /// A sumcheck round asserts its conditions when its norm bound and its most inner norm bound
+    /// are finite. The composed witness here has norm `2^30`, and the bound argued from the
+    /// aggregate that covers the image is past the no-wrap limit of any ring; a composed witness
+    /// of norm 50 is within it.
+    #[test]
+    fn a_sumcheck_round_asserts_its_conditions_when_its_bounds_are_calibrated() {
+        let check = |norm_bound: f64, most_inner_bound: f64, coefficient: i64| {
+            let mut config = toy();
+            config.norm_bound = norm_bound;
+            config.most_inner_norm_bound = most_inner_bound;
+            let composed = data(config.composed_witness_length, &[coefficient]);
+            let commitment = committed(&config.commitment_recursion, &[3], &[4]);
+            let opening = committed(&config.opening_recursion, &[3], &[4]);
+            let projection = committed(coarse(&config), &[3], &[4]);
+            panic_message(std::panic::catch_unwind(|| {
+                check_sumcheck_round(
+                    &config,
+                    &composed,
+                    &commitment,
+                    &opening,
+                    Some(&projection),
+                    None,
+                    4,
+                )
+            }))
+        };
+        let message = check(1e3, 1e3, 1 << 30).expect("a panic");
+        assert!(
+            message.contains("inner-product norm extraction"),
+            "{message}"
+        );
+        assert_eq!(check(1e3, 1e3, 50), None);
+        assert_eq!(check(f64::INFINITY, f64::INFINITY, 1 << 30), None);
+        assert_eq!(check(1e3, f64::INFINITY, 1 << 30), None);
+        assert_eq!(check(f64::INFINITY, 1e3, 1 << 30), None);
+    }
 }

@@ -14,7 +14,9 @@ without an argument the binary runs `p-28`. `p-29` has only the exact-norm chain
 
 The sets themselves live in `src/instantiation.rs` (binary crate); the library only receives the
 chain as a `rokoko::protocol::params::Instantiation`. A build for `rings/n128_d4.toml` uses
-`src/instantiation_n128_d4.rs` instead, chosen in `src/main.rs` by the spec's file name.
+`src/instantiation_n128_d4.rs` instead, and one for `rings/goldilocks_k5.toml` uses
+`src/instantiation_goldilocks_k5.rs` (`p-26` and `p-28` only), chosen in `src/main.rs` by the
+spec's file name.
 
 Features are defined in `Cargo.toml`; the defaults already include:
 - `unsafe-sumcheck` — turns on unsafe sumcheck optimizations

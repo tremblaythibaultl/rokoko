@@ -639,36 +639,33 @@ mod tests {
         }
     }
 
-    /// Fixed weight 40 and bound 12.4 at the 288th roots: about 3.04 attempts per challenge, and
-    /// `C(96, 40) 2^40` challenges times the acceptance rate, about `2^128.9`, after rejection. An
-    /// independent simulation gives 3.044 attempts and `2^128.86`; the windows are five standard
-    /// deviations of 4000 accepted challenges wide.
+    /// The sampler of `rings/goldilocks_k5.toml`, fixed weight 40 and bound 12.4 at the 288th
+    /// roots (proposal, section 2.4), takes about 3.05 attempts per challenge, which leaves
+    /// `C(96, 40) 2^40 / 3.05 = 2^128.86` challenges after rejection. The spec's figures come from
+    /// 10^8 attempts, of which 32.811% are at most 12.4 (3.0477 attempts per challenge). The
+    /// number of attempts for `n` challenges at acceptance rate `p` has mean `n / p` and variance
+    /// `n (1 - p) / p^2`, a standard deviation of 0.0177 attempts per challenge for the 20000
+    /// drawn here: the window is five of them wide on each side. Over the same 10^8 attempts a
+    /// bound of 12.3 takes 3.3075 attempts per challenge and one of 12.5 takes 2.8227, each more
+    /// than eight of its own standard deviations outside the window. The challenges are drawn at
+    /// the weight and the bound of the spec, so the window is a test of the spec's constants.
     #[cfg(rokoko_family = "trinomial")]
     #[test]
-    fn weight_40_bound_12_4_takes_about_three_attempts() {
-        const W: usize = 40;
-        const BOUND: f64 = 12.4;
-        let accepted = 4000;
+    fn weight_40_bound_12_4_takes_about_3_05_attempts() {
+        let accepted = 20_000;
         let mut hasher = HashWrapper::new();
         let mut attempts = 0;
         for _ in 0..accepted {
-            let (c, tries) = sample_fixed_weight_challenge::<W>(&mut hasher, BOUND, b"rate");
-            assert!(op_norm_direct(&c) <= BOUND + 1e-9);
+            let (c, tries) =
+                sample_fixed_weight_challenge::<TAU>(&mut hasher, T_OP_NORM_BOUND, b"rate");
+            assert_eq!(weight(&c), 40);
+            assert!(op_norm_direct(&c) <= 12.4 + 1e-9);
             attempts += tries;
         }
         let per_challenge = attempts as f64 / accepted as f64;
         assert!(
-            (2.85..=3.25).contains(&per_challenge),
-            "{per_challenge} attempts per challenge"
-        );
-        // log2 of C(96, 40) 2^40.
-        let before_rejection: f64 = (0..W)
-            .map(|i| ((N - i) as f64 / (W - i) as f64).log2() + 1.0)
-            .sum();
-        let after_rejection = before_rejection - per_challenge.log2();
-        assert!(
-            (128.75..=128.97).contains(&after_rejection),
-            "2^{after_rejection} challenges after rejection"
+            (2.96..=3.136).contains(&per_challenge),
+            "{per_challenge} attempts per challenge at weight {TAU} and bound {T_OP_NORM_BOUND}"
         );
     }
 

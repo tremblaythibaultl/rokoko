@@ -1,17 +1,24 @@
-#[cfg(rokoko_family = "trinomial")]
+#[cfg(all(rokoko_family = "trinomial", not(rokoko_ring = "goldilocks_k5")))]
 compile_error!(
-    "no parameter sets for the trinomial (Goldilocks) rings yet: their instantiation module is \
-     still to come; build and test the library only (`cargo test --lib`)"
+    "the trinomial (Goldilocks) family has parameter sets for rings/goldilocks_k5.toml only \
+     (src/instantiation_goldilocks_k5.rs)"
 );
 
-#[cfg_attr(rokoko_ring = "n128_d4", allow(dead_code))]
+#[cfg_attr(
+    any(rokoko_ring = "n128_d4", rokoko_ring = "goldilocks_k5"),
+    allow(dead_code)
+)]
 mod instantiation;
+#[cfg(rokoko_ring = "goldilocks_k5")]
+mod instantiation_goldilocks_k5;
 #[cfg(rokoko_ring = "n128_d4")]
 mod instantiation_n128_d4;
 
 /// The parameter sets of the ring spec the crate is built with.
-#[cfg(not(rokoko_ring = "n128_d4"))]
+#[cfg(not(any(rokoko_ring = "n128_d4", rokoko_ring = "goldilocks_k5")))]
 use instantiation as ring_instantiation;
+#[cfg(rokoko_ring = "goldilocks_k5")]
+use instantiation_goldilocks_k5 as ring_instantiation;
 #[cfg(rokoko_ring = "n128_d4")]
 use instantiation_n128_d4 as ring_instantiation;
 
@@ -166,14 +173,23 @@ mod tests {
         execute(&instantiation(ParamSet::P28).unwrap());
     }
 
+    /// The witness shapes of rounds 3 and 4 of p-28, where the boundary test below cuts the
+    /// chain.
+    #[cfg(not(rokoko_ring = "goldilocks_k5"))]
+    const ROUND_3_AND_4: [(usize, usize); 2] = [(256, 32), (512, 8)];
+    #[cfg(rokoko_ring = "goldilocks_k5")]
+    const ROUND_3_AND_4: [(usize, usize); 2] = [(512, 16), (512, 8)];
+
     #[test]
     fn round_boundary_extraction() {
         init_common();
         let inst = instantiation(ParamSet::P28).unwrap();
         let mut run = execute_to_boundary(&inst, NonZeroUsize::new(3).unwrap());
 
-        assert_eq!(run.prover.witness.height, 256);
-        assert_eq!(run.prover.witness.width, 32);
+        assert_eq!(
+            (run.prover.witness.height, run.prover.witness.width),
+            ROUND_3_AND_4[0]
+        );
         assert_eq!(run.verifier.commitment_root.len(), 1);
         assert_eq!(run.prover.claims.len(), 2);
         assert_eq!(run.verifier.claims.len(), 2);
@@ -194,8 +210,10 @@ mod tests {
         assert_eq!(first_row.tensor_layers.len(), 1);
 
         let run4 = execute_to_boundary(&inst, NonZeroUsize::new(4).unwrap());
-        assert_eq!(run4.prover.witness.height, 512);
-        assert_eq!(run4.prover.witness.width, 8);
+        assert_eq!(
+            (run4.prover.witness.height, run4.prover.witness.width),
+            ROUND_3_AND_4[1]
+        );
         assert_eq!(
             run4.prover.evaluation_points,
             run4.verifier.evaluation_points

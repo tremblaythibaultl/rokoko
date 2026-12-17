@@ -4,7 +4,18 @@ family = "trinomial"
 degree = 96
 mod_q = 18446744069414584321 # 2^64 - 2^32 + 1
 # Fold challenges: 40 coefficients +-1 at uniform positions, kept when the canonical operator norm
-# max |c(zeta_288^k)|, k coprime to 288, is at most the bound. These are simulated values; the
-# final bound comes from calibration.
+# max |c(zeta_288^k)|, k coprime to 288, is at most the bound, 12.4 (proposal, section 2.4).
+# Measured with the crate's sampler: of 10^8 attempts, 32811191 are at most 12.4, a rate of
+# 0.32811, so about 3.048 attempts per challenge and C(96,40) * 2^40 * 0.32811 = 2^128.858
+# challenges after rejection. A one-sided Hoeffding bound on the rate puts the set above 2^128.856
+# at confidence 1 - 2^-40; it is below 2^128 only if the rate is below 0.18105, which 10^8
+# attempts exclude with a failure probability under e^(-4 * 10^6).
 tau = 40 # C(96,40) * 2^40 = 2^130.47 challenges before rejection
-op_norm_bound = 12.4 # simulated: about 3.04 sampling attempts per challenge, 2^128.9 after rejection
+op_norm_bound = 12.4 # about 3.05 sampling attempts per challenge, 2^128.86 after rejection
+# Fine-projection batches: a batch checks the projection with a tensor of l challenges in Z_p,
+# l = log2(blocks * 256 * width), and misses a wrong image with probability at most l / p
+# (Schwartz-Zippel; paper, Lemma 8, kappa_sz = (l / q)^n_bat). The largest fine round of p-26 and
+# p-28 has 2^3 blocks and 2^5 columns, l = 16: (16 / 2^64)^2 = 2^-120 per round for two
+# batches, 2^-117.7 over the 5 rounds with a fine projection, short of 2^-128; three give
+# (16 / 2^64)^3 = 2^-180 per round and 2^-177.7 over the 5 rounds.
+projection_batches = 3
